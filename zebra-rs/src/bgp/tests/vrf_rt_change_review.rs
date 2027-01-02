@@ -1270,6 +1270,7 @@ pub(super) fn export(bgp: &mut Bgp, vrf: &str, prefix: &str) {
             prefix,
             attr,
             label,
+            via_ibgp: false,
         },
         ipnet::IpNet::V6(prefix) => crate::bgp::vrf::BgpGlobalMsg::ExportV6 {
             to: crate::bgp::vrf::ExportTo::Both,
@@ -1277,6 +1278,7 @@ pub(super) fn export(bgp: &mut Bgp, vrf: &str, prefix: &str) {
             prefix,
             attr,
             label,
+            via_ibgp: false,
         },
     };
     bgp.process_vrf_global_msg(msg);
@@ -1549,6 +1551,7 @@ async fn a_vrf_with_an_export_policy_exports_again() {
             attr: BgpAttr::default(),
             label: 100,
             to: ExportTo::Vpn,
+            via_ibgp: false,
         });
         set_rts(
             &mut bgp,

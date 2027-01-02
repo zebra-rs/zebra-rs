@@ -361,6 +361,7 @@ async fn a_change_of_the_domains_reaches_the_running_task() {
             segs: Vec::new(),
             seg_encap: None,
         }],
+        via_ibgp: false,
     };
     bgp.vrf_registry["red"].inbox.send(held).unwrap();
     for (after, want) in [(cfg, Some("6500:1:EVPN")), (off, None)] {

@@ -160,8 +160,12 @@ impl Lab {
     fn import(&mut self, source: ImportSource, prefix: &str, attr: BgpAttr) {
         let rd: RouteDistinguisher = "65001:1".parse().unwrap();
         match prefix.parse().unwrap() {
-            IpNet::V4(p) => self.vrf.handle_import_v4(rd, source, p, attr, 100, &[]),
-            IpNet::V6(p) => self.vrf.handle_import_v6(rd, source, p, attr, 100, &[]),
+            IpNet::V4(p) => self
+                .vrf
+                .handle_import_v4(rd, source, p, attr, 100, &[], false),
+            IpNet::V6(p) => self
+                .vrf
+                .handle_import_v6(rd, source, p, attr, 100, &[], false),
         }
     }
 

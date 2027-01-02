@@ -2222,6 +2222,13 @@ pub struct BgpRib {
     /// same prefix — e.g. the echo of a PE's own export that an Inter-AS
     /// Option AB hybrid ASBR re-originates back at it. Default `false`.
     pub vrf_imported: bool,
+    /// Stands for a VPN route that an iBGP peer sent: a VRF's import of it,
+    /// or what an `inter-as-hybrid` VRF makes of that import in the VPN
+    /// table. Both are `Originated`, so `typ` does not say it. The second
+    /// is not for iBGP peers, as the route itself is not. Otherwise two
+    /// ASBRs of one AS would each stand on the other's copy, and keep the
+    /// route after its origin withdrew it.
+    pub via_ibgp: bool,
     /// Explicit local unicast import. Kept separate from RD-based imports.
     pub local_import: Option<Arc<super::vrf::local::LocalPath>>,
     /// EVPN RFC 9251 §9.1 Flags octet (IGMP/MLD version + include/exclude
@@ -2397,6 +2404,7 @@ impl BgpRib {
             esi: None,
             vrf_transit_only: false,
             vrf_imported: false,
+            via_ibgp: false,
             local_import: None,
             smet_flags: 0,
             igmp_max_resp_time: 0,
@@ -2411,6 +2419,19 @@ impl BgpRib {
 
     pub fn is_originated(&self) -> bool {
         self.typ.is_originated()
+    }
+
+    /// Did the route come from an iBGP peer, here or by way of a VRF?
+    pub fn learned_from_ibgp(&self) -> bool {
+        self.typ == BgpRibType::IBGP || self.via_ibgp
+    }
+
+    /// May the row not go to peers of `peer_type`, because an iBGP peer sent
+    /// the route an `inter-as-hybrid` VRF made it from? No exception for
+    /// route-reflector clients (RFC 4456): a client can be the other ASBR. A
+    /// VRF's import is for all its CEs.
+    fn withheld_from(&self, peer_type: PeerType) -> bool {
+        self.via_ibgp && !self.vrf_imported && peer_type == PeerType::IBGP
     }
 }
 
@@ -18781,7 +18802,7 @@ pub fn route_update_ipv4(
     // Inter-AS Option AB: a received VPNv4 route an `inter-as-hybrid` VRF
     // imports is relayed only by that VRF's re-export (an Originated row,
     // built separately), never transparently — suppress the direct relay.
-    if rib.vrf_transit_only {
+    if rib.vrf_transit_only || rib.withheld_from(ctx.peer_type) {
         return None;
     }
 
@@ -19105,7 +19126,7 @@ pub fn route_update_ipv6(
     }
     // Inter-AS Option AB: a VPNv6 route a hybrid VRF imports is relayed
     // only via that VRF's re-export, never transparently (see the v4 path).
-    if rib.vrf_transit_only {
+    if rib.vrf_transit_only || rib.withheld_from(peer.peer_type) {
         return None;
     }
     // RFC 1997 well-known communities: NO_ADVERTISE / NO_EXPORT. Unlike

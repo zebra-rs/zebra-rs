@@ -7,6 +7,7 @@ use super::v6_link_local_pin_tests::{RibRx, add_unnumbered_on, bgp};
 use super::vrf_rt_change_review_tests::{Rts, VrfRx, add_vrf};
 use super::*;
 use crate::bgp::nht::NhtDep;
+use crate::bgp::peer::PeerType;
 use crate::bgp::route::{BgpRib, BgpRibType};
 use crate::bgp::vrf::msg::{BgpVrfMsg, ImportSource};
 use crate::bgp::vrf::{BgpGlobalMsg, ExportTo};
@@ -219,6 +220,7 @@ impl Lab {
                     attr: attr.clone(),
                     label: OWN,
                     to,
+                    via_ibgp: false,
                 },
                 BgpGlobalMsg::ExportV6 {
                     vrf: vrf(),
@@ -226,6 +228,7 @@ impl Lab {
                     attr,
                     label: OWN,
                     to,
+                    via_ibgp: false,
                 },
             ],
             None => [
@@ -820,5 +823,75 @@ async fn med_change_reselects_only_changed_received_vpn_paths() {
     for rx in [&mut lab.red, &mut lab.blue] {
         assert!(matches!(rx.try_recv(), Ok(BgpVrfMsg::ReselectMed(_))));
         assert!(rx.try_recv().is_err(), "unchanged VPN selection replayed");
+    }
+}
+
+/// Whether an iBGP peer sent the VPN routes the VRF was told of since.
+fn via_ibgp(rx: &mut VrfRx) -> Vec<bool> {
+    let mut told = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        match msg {
+            BgpVrfMsg::ImportV4 {
+                source, via_ibgp, ..
+            }
+            | BgpVrfMsg::ImportV6 {
+                source, via_ibgp, ..
+            } if source == ImportSource::Vpn => told.push(via_ibgp),
+            _ => {}
+        }
+    }
+    told
+}
+
+/// A VRF is told with each VPN route whether an iBGP peer sent it: when the
+/// route arrives, when it is sent once more, and when it comes by way of
+/// another VRF of this router.
+#[tokio::test]
+async fn a_vrf_knows_the_routes_an_ibgp_peer_sent() {
+    for peer_type in [PeerType::IBGP, PeerType::EBGP] {
+        let ibgp = peer_type == PeerType::IBGP;
+        let mut lab = Lab::new();
+        let peer = lab.a.peer;
+        lab.bgp.peers.get_mut_by_idx(peer).unwrap().peer_type = peer_type;
+        lab.announce(a, "65000:1");
+        lab.up(a);
+        assert_eq!(via_ibgp(&mut lab.blue), [ibgp; 2]);
+
+        for table in [
+            crate::bgp::vrf::VrfPolicyTable::Ipv4,
+            crate::bgp::vrf::VrfPolicyTable::Ipv6,
+        ] {
+            lab.bgp.process_vrf_global_msg(BgpGlobalMsg::Reimport {
+                vrf: "blue".into(),
+                table,
+            });
+        }
+        assert_eq!(via_ibgp(&mut lab.blue), [ibgp; 2], "once more");
+    }
+
+    for ibgp in [true, false] {
+        let mut lab = Lab::new();
+        let attr = attr("65002", "65000:1");
+        for msg in [
+            BgpGlobalMsg::Export {
+                vrf: "red".into(),
+                prefix: V4.parse().unwrap(),
+                attr: attr.clone(),
+                label: OWN,
+                to: ExportTo::Vpn,
+                via_ibgp: ibgp,
+            },
+            BgpGlobalMsg::ExportV6 {
+                vrf: "red".into(),
+                prefix: V6.parse().unwrap(),
+                attr,
+                label: OWN,
+                to: ExportTo::Vpn,
+                via_ibgp: ibgp,
+            },
+        ] {
+            lab.bgp.process_vrf_global_msg(msg);
+        }
+        assert_eq!(via_ibgp(&mut lab.blue), [ibgp; 2], "by way of red");
     }
 }

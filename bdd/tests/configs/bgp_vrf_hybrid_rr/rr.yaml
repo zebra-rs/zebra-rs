@@ -1,0 +1,59 @@
+# rr (AS 65000): the route reflector of pe, asbr1 and asbr2, for VPNv4
+# over IPv4 and VPNv6 over IPv6.
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.24.9
+    timer:
+      adv-interval:
+        ibgp: 1
+    neighbor:
+    - remote-address: 192.168.24.1
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+    - remote-address: 192.168.24.2
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+    - remote-address: 192.168.24.3
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+    - remote-address: 2001:db8:24::1
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: vpnv6
+        enabled: true
+    - remote-address: 2001:db8:24::2
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: vpnv6
+        enabled: true
+    - remote-address: 2001:db8:24::3
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: vpnv6
+        enabled: true

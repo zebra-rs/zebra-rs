@@ -55,6 +55,18 @@ impl Vrf {
     }
 
     pub fn import_attr(&mut self, rd: &str, source: ImportSource, prefix: &str, attr: BgpAttr) {
+        self.import_via(rd, source, prefix, attr, false);
+    }
+
+    /// `via_ibgp`: an iBGP peer sent the route.
+    pub fn import_via(
+        &mut self,
+        rd: &str,
+        source: ImportSource,
+        prefix: &str,
+        attr: BgpAttr,
+        via_ibgp: bool,
+    ) {
         let rd: RouteDistinguisher = rd.parse().unwrap();
         let transport = [crate::rib::nht::ResolvedNexthop {
             addr: "192.0.2.1".parse().unwrap(),
@@ -66,10 +78,10 @@ impl Vrf {
         match prefix.parse().unwrap() {
             IpNet::V4(p) => self
                 .vrf
-                .handle_import_v4(rd, source, p, attr, 100, &transport),
+                .handle_import_v4(rd, source, p, attr, 100, &transport, via_ibgp),
             IpNet::V6(p) => self
                 .vrf
-                .handle_import_v6(rd, source, p, attr, 100, &transport),
+                .handle_import_v6(rd, source, p, attr, 100, &transport, via_ibgp),
         }
     }
 

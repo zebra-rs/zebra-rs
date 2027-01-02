@@ -115,6 +115,27 @@ re-imported into the same VRF — is already handled:
 - the inter-AS leg is **eBGP**, so the AS-path loop check drops a route
   that returns to the AS that emitted it.
 
+### Two ASBRs in one AS
+
+For redundancy an AS can have two `inter-as-hybrid` ASBRs, connected by a
+route reflector or by a direct iBGP session. Each imports the other's
+re-exports. So that neither keeps a route alive on the other's copy after
+the origin has withdrawn it, an ASBR follows the usual iBGP rule:
+
+- a VPN route it imported from an **iBGP** peer is re-exported to **eBGP**
+  peers only, never to iBGP peers;
+- a route from the other AS is re-exported to all peers, also while the
+  copy of the other ASBR is the better path in the VRF.
+
+There is no exception for route-reflector clients. An ASBR that is itself
+the route reflector of its PEs therefore does not pass the routes its
+`inter-as-hybrid` VRFs import from one PE to another: give the PEs a
+session with each other or a separate route reflector.
+
+This covers VPNv4 and VPNv6. It does not cover EVPN Type-5: two
+`inter-as-hybrid` ASBRs that also exchange Type-5 routes of the same VRF
+can still keep a withdrawn route alive between them.
+
 ## Forwarding
 
 Every hop carries an MPLS label; at each ASBR the label terminates into
