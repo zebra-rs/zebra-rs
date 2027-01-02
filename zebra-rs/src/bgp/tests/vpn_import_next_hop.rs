@@ -8,7 +8,7 @@ use super::vrf_rt_change_review_tests::{Rts, VrfRx, add_vrf};
 use super::*;
 use crate::bgp::nht::NhtDep;
 use crate::bgp::peer::PeerType;
-use crate::bgp::route::{BgpRib, BgpRibType};
+use crate::bgp::route::{BgpRib, BgpRibType, MedPolicy};
 use crate::bgp::vrf::msg::{BgpVrfMsg, ImportSource};
 use crate::bgp::vrf::{BgpGlobalMsg, ExportTo};
 use crate::rib::nht::{NexthopResolution, ResolvedNexthop};
@@ -787,7 +787,6 @@ async fn sibling_and_remote_sharing_an_rd_keep_independent_forwarding() {
 #[tokio::test]
 #[ignore = "changes process-wide MED policy, run alone"]
 async fn med_change_reselects_only_changed_received_vpn_paths() {
-    use crate::bgp::route::MedPolicy;
     struct Restore(MedPolicy);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1162,4 +1161,157 @@ async fn a_received_path_under_our_own_gets_label_and_swap_entry() {
     swaps.lead_to(&mut lab, None, "no transit");
     lab.bgp.reconcile_transit_labels(false);
     swaps.lead_to(&mut lab, Some(a), "transit");
+}
+
+/// Two PEs, `a` and `b`, and the `inter-as-hybrid` VRF red have one RD. The
+/// route of red is the best one. Returns an iBGP and an eBGP peer as well.
+fn two_pes_under_the_hybrid_vrfs_own(
+    path_b: &'static str,
+    meds: [Option<u32>; 2],
+) -> (Lab, [usize; 2]) {
+    let mut lab = lab_between(PeerType::IBGP, true, PeerType::IBGP);
+    lab.b.path = path_b;
+    lab.bgp
+        .rib_known_vrfs
+        .get_mut("red")
+        .unwrap()
+        .inter_as_hybrid = true;
+    let like = lab.b.peer;
+    lab.bgp.peers.get_mut_by_idx(like).unwrap().reflector_client = true;
+    let others = [(0xc, PeerType::IBGP), (0xd, PeerType::EBGP)].map(|(n, peer_type)| {
+        let link_local = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, n);
+        let ident = add_unnumbered_on(&mut lab.bgp, link_local, n.into());
+        let like = lab.bgp.peers.get_by_idx(like).unwrap();
+        let enhe = like.cap_send.extended_nexthop.clone();
+        let peer = lab.bgp.peers.get_mut_by_idx(ident).unwrap();
+        peer.peer_type = peer_type;
+        peer.cap_send.extended_nexthop = enhe.clone();
+        peer.cap_recv.extended_nexthop = enhe;
+        // The VRF's VPNv6 route leaves with our IPv6 address as next hop.
+        peer.param.local_addr = Some("[2001:db8::9]:179".parse().unwrap());
+        lab.bgp.peers.membership_enroll(ident);
+        let router_id = lab.bgp.router_id;
+        let bgp = &mut lab.bgp;
+        crate::bgp::update_group::attach(
+            &mut bgp.update_groups,
+            &mut bgp.peers,
+            ident,
+            router_id,
+            false,
+        );
+        ident
+    });
+    lab.announce_med(a, "65000:1", meds[0]);
+    lab.announce_med(b, "65000:1", meds[1]);
+    lab.up(a);
+    lab.up(b);
+    let mut own = attr("65002", "65000:1");
+    own.med = Some(bgp_packet::Med::new(5));
+    for prefix in [V4, V6] {
+        let (vrf, label, to, via_ibgp) = ("red".to_string(), OWN, ExportTo::Vpn, true);
+        let attr = own.clone();
+        lab.bgp
+            .process_vrf_global_msg(match prefix.parse().unwrap() {
+                IpNet::V4(prefix) => BgpGlobalMsg::Export {
+                    vrf,
+                    prefix,
+                    attr,
+                    label,
+                    to,
+                    via_ibgp,
+                },
+                IpNet::V6(prefix) => BgpGlobalMsg::ExportV6 {
+                    vrf,
+                    prefix,
+                    attr,
+                    label,
+                    to,
+                    via_ibgp,
+                },
+            });
+    }
+    (lab, others)
+}
+
+const ALWAYS_COMPARE: MedPolicy = MedPolicy {
+    always_compare: true,
+    missing_as_worst: false,
+};
+const MISSING_AS_WORST: MedPolicy = MedPolicy {
+    always_compare: false,
+    missing_as_worst: true,
+};
+
+/// A MED policy can move the path behind a route that stays the best one:
+/// that is for the iBGP peers, which are not sent the best one.
+#[tokio::test]
+async fn a_med_policy_moves_the_path_beside_the_hybrid_vrfs_own() {
+    let default = MedPolicy::default();
+    for (path_b, meds, moved_by, not_by) in [
+        (
+            "65003",
+            [Some(80), Some(70)],
+            ALWAYS_COMPARE,
+            MISSING_AS_WORST,
+        ),
+        ("65002", [None, Some(70)], MISSING_AS_WORST, ALWAYS_COMPARE),
+    ] {
+        let (lab, _) = two_pes_under_the_hybrid_vrfs_own(path_b, meds);
+        let changes = |med| {
+            let shard = &lab.bgp.shard;
+            let v4 = shard.v4vpn[&rd()].beside_changes(V4.parse().unwrap(), default, med);
+            let v6 = shard.v6vpn[&rd()].beside_changes(V6.parse().unwrap(), default, med);
+            assert_eq!(v4, v6);
+            v4
+        };
+        assert_eq!(changes(moved_by), [PeerType::IBGP]);
+        assert_eq!(changes(not_by), []);
+        assert_eq!(changes(default), []);
+    }
+}
+
+/// The iBGP peers are sent the path that a new MED policy puts behind the
+/// VRF's route. The eBGP peers have that route already and are sent nothing.
+#[tokio::test]
+#[ignore = "changes process-wide MED policy, run alone"]
+async fn med_change_sends_ibgp_peers_the_path_beside_the_hybrid_vrfs_own() {
+    struct Restore(MedPolicy);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.install();
+        }
+    }
+    let _restore = Restore(MedPolicy::current());
+    for (policy, path_b, meds) in [
+        (ALWAYS_COMPARE, "65003", [Some(80), Some(70)]),
+        (MISSING_AS_WORST, "65002", [None, Some(70)]),
+    ] {
+        MedPolicy::default().install();
+        let (mut lab, [ibgp, ebgp]) = two_pes_under_the_hybrid_vrfs_own(path_b, meds);
+        let have = |lab: &Lab, med| {
+            assert_eq!(sent(lab, ibgp, "65000:1"), [Some(med); 2], "{policy:?}");
+            assert_eq!(sent(lab, ebgp, "65000:1"), [Some(5); 2], "{policy:?}");
+        };
+        let first = meds[0].unwrap_or(0);
+        have(&lab, first);
+        // What is to be sent still: nothing from before.
+        for (policy, med) in [(policy, 70), (policy, 70), (MedPolicy::default(), first)] {
+            for ident in [ibgp, ebgp] {
+                let peer = lab.bgp.peers.get_mut_by_idx(ident).unwrap();
+                peer.cache_vpnv4.clear();
+                peer.cache_vpnv4_rev.clear();
+                peer.cache_vpnv6.clear();
+                peer.cache_vpnv6_rev.clear();
+            }
+            let moved = MedPolicy::current() != policy;
+            policy.install();
+            lab.bgp.bestpath_recompute_all();
+            have(&lab, med);
+            for (ident, sent) in [(ibgp, moved), (ebgp, false)] {
+                let peer = lab.bgp.peers.get_by_idx(ident).unwrap();
+                let queued = [!peer.cache_vpnv4.is_empty(), !peer.cache_vpnv6.is_empty()];
+                assert_eq!(queued, [sent; 2], "{policy:?}");
+            }
+        }
+    }
 }

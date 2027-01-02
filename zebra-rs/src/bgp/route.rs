@@ -3293,14 +3293,43 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
     /// `inter-as-hybrid` VRF with the RD of the PE has its route beside the
     /// one it made it from. `None`: `best` it is.
     fn beside_withheld(&self, prefix: P, best: &BgpRib, peer_type: PeerType) -> Option<BgpRib> {
+        let index = self.beside_index(prefix, best, peer_type, self.med_policy())?;
+        Some(self.candidates(prefix)[index].clone())
+    }
+
+    fn beside_index(
+        &self,
+        prefix: P,
+        best: &BgpRib,
+        peer_type: PeerType,
+        med: MedPolicy,
+    ) -> Option<usize> {
         if !best.withheld_from(peer_type) {
             return None;
         }
-        let cands = self.candidates(prefix);
-        let (index, _) = Self::best_matching(cands, self.med_policy(), |rib| {
+        Self::best_matching(self.candidates(prefix), med, |rib| {
             rib.nexthop_reachable && !rib.withheld_from(peer_type)
-        })?;
-        Some(cands[index].clone())
+        })
+        .map(|(index, _)| index)
+    }
+
+    /// The peers that are sent another path in the place of the selected one
+    /// ([`Self::beside_withheld`]) when the MED policy changes from
+    /// `previous` to `med`. To ask where the selected path stays the same.
+    pub(super) fn beside_changes(
+        &self,
+        prefix: P,
+        previous: MedPolicy,
+        med: MedPolicy,
+    ) -> Vec<PeerType> {
+        let Some(best) = self.1.get(&prefix) else {
+            return Vec::new();
+        };
+        let index = |peer_type, med| self.beside_index(prefix, best, peer_type, med);
+        [PeerType::IBGP, PeerType::EBGP]
+            .into_iter()
+            .filter(|&to| index(to, previous) != index(to, med))
+            .collect()
     }
 
     /// The selected paths, as plain neighbors of `peer_type` are sent them.
@@ -8207,6 +8236,19 @@ fn route_advertise_batch<A: BatchAfi>(
     _source_peer: usize,
     bgp: &mut BgpTop,
     peers: &mut PeerMap,
+    memo: BTreeMap<super::update_group::UpdateGroupId, AdvertiseOutcome<A::Nlri>>,
+) {
+    route_advertise_batch_to::<A>(rd, prefix, selected, None, bgp, peers, memo);
+}
+
+/// [`route_advertise_batch`], to the peers of type `only` if there is one.
+fn route_advertise_batch_to<A: BatchAfi>(
+    rd: Option<RouteDistinguisher>,
+    prefix: A::Prefix,
+    selected: &[BgpRib],
+    only: Option<PeerType>,
+    bgp: &mut BgpTop,
+    peers: &mut PeerMap,
     mut memo: BTreeMap<super::update_group::UpdateGroupId, AdvertiseOutcome<A::Nlri>>,
 ) {
     // `select_best_path` returns the winner first and any multipath
@@ -8223,6 +8265,9 @@ fn route_advertise_batch<A: BatchAfi>(
 
     for ident in peer_idents {
         let peer = peers.get_mut_by_idx(ident).expect("peer exists");
+        if only.is_some_and(|only| only != peer.peer_type) {
+            continue;
+        }
         let add_path = peer.opt.is_add_path_send(afi, safi);
         let group_id = peer.update_group_id.get(&afi_safi).cloned();
         let beside = if peer.peer_type.is_ibgp() {
@@ -8266,6 +8311,32 @@ fn route_advertise_batch<A: BatchAfi>(
             AdvertiseOutcome::Withdraw => {
                 A::withdraw(peer, rd, prefix, new_best, bgp);
             }
+        }
+    }
+}
+
+/// Send the plain neighbors of type `to` the path they get for a VPN route
+/// whose selected path is the same as before, and the path they get in its
+/// place is not ([`LocalRibTable::beside_changes`]). All others have theirs.
+pub(super) fn route_advertise_vpn_beside(
+    rd: RouteDistinguisher,
+    prefix: IpNet,
+    to: PeerType,
+    bgp: &mut BgpTop,
+    peers: &mut PeerMap,
+) {
+    match prefix {
+        IpNet::V4(p) => {
+            let best = bgp.shard.v4vpn.get(&rd).and_then(|t| t.1.get(&p)).cloned();
+            let (rd, best) = (Some(rd), best.as_slice());
+            let memo = BTreeMap::new();
+            route_advertise_batch_to::<V4Batch>(rd, p, best, Some(to), bgp, peers, memo);
+        }
+        IpNet::V6(p) => {
+            let best = bgp.shard.v6vpn.get(&rd).and_then(|t| t.1.get(&p)).cloned();
+            let (rd, best) = (Some(rd), best.as_slice());
+            let memo = BTreeMap::new();
+            route_advertise_batch_to::<V6Batch>(rd, p, best, Some(to), bgp, peers, memo);
         }
     }
 }

@@ -7904,6 +7904,9 @@ impl Bgp {
             (u32, std::net::IpAddr, super::nht::NexthopState),
             Vec<NhtDep>,
         > = std::collections::BTreeMap::new();
+        // VPN routes whose selected path stays, and the peers that are sent
+        // another path in its place now.
+        let mut beside = Vec::new();
         for (dep, mut keys) in keys_of {
             let changes = match &dep {
                 NhtDep::V4(p) => {
@@ -7913,7 +7916,8 @@ impl Bgp {
                 NhtDep::V4lu(p) => self.shard.v4lu.winner_would_change(*p, med),
                 NhtDep::V6lu(p) => self.shard.v6lu.winner_would_change(*p, med),
                 // A local winner can stay put while the best received
-                // path beside it changes for the owner and subscribers.
+                // path beside it changes for the owner and subscribers, and
+                // for the peers that are not sent the winner.
                 NhtDep::V4vpn(rd, p) => self.shard.v4vpn.get(rd).is_some_and(|t| {
                     if t.winner_would_change(*p, med) {
                         return true;
@@ -7923,6 +7927,12 @@ impl Bgp {
                     {
                         self.vrfs_follow_v4(*rd, *p, std::slice::from_ref(winner), &[], None);
                     }
+                    let changes = t.beside_changes(*p, previous, med);
+                    beside.extend(
+                        changes
+                            .into_iter()
+                            .map(|to| (*rd, ipnet::IpNet::V4(*p), to)),
+                    );
                     false
                 }),
                 NhtDep::V6vpn(rd, p) => self.shard.v6vpn.get(rd).is_some_and(|t| {
@@ -7934,6 +7944,12 @@ impl Bgp {
                     {
                         self.vrfs_follow_v6(*rd, *p, std::slice::from_ref(winner), &[], None);
                     }
+                    let changes = t.beside_changes(*p, previous, med);
+                    beside.extend(
+                        changes
+                            .into_iter()
+                            .map(|to| (*rd, ipnet::IpNet::V6(*p), to)),
+                    );
                     false
                 }),
                 // EVPN is re-run by the direct walk below (every route
@@ -8003,6 +8019,9 @@ impl Bgp {
             vrf_transport_v6: None,
             as_sets_withdraw: self.as_sets_withdraw,
         };
+        for (rd, prefix, to) in beside {
+            super::route::route_advertise_vpn_beside(rd, prefix, to, &mut top, &mut self.peers);
+        }
         super::route::bestpath_recompute_untracked(&mut top, &mut self.peers, v4_in_pool);
     }
 
