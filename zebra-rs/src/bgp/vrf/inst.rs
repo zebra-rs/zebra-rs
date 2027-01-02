@@ -5345,6 +5345,10 @@ mod rpki_tests;
 mod ce_import_fallback_tests;
 
 #[cfg(test)]
+#[path = "tests/ce_srv6_sid.rs"]
+mod ce_srv6_sid_tests;
+
+#[cfg(test)]
 #[path = "tests/gateway_pe.rs"]
 mod gateway_pe_tests;
 
