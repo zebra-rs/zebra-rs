@@ -38,7 +38,7 @@ fn fresh_bgp() -> Bgp {
 }
 
 /// An Established EVPN peer whose writer channel the test drains.
-pub(super) fn peer(
+pub(in crate::bgp) fn peer(
     bgp: &mut Bgp,
     addr: &str,
     ebgp: bool,

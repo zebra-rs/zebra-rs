@@ -684,18 +684,22 @@ struct LocalImportJson {
     generation: u64,
     revision: u64,
     forwarding_ready: bool,
-    suppression_reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suppression_reason: Option<&'static str>,
 }
 
 fn local_import_json(rib: &BgpRib) -> Option<LocalImportJson> {
-    let path = rib.local_import.as_ref()?;
+    let candidate = rib.local_import.as_ref()?;
+    let path = &candidate.path;
     Some(LocalImportJson {
         source_vrf: path.source.clone(),
         source_table: path.table_id,
         generation: path.generation,
         revision: path.revision,
-        forwarding_ready: false,
-        suppression_reason: "source forwarding pending",
+        forwarding_ready: !rib.local_import_pending(),
+        suppression_reason: rib
+            .local_import_pending()
+            .then_some("source forwarding pending"),
     })
 }
 
@@ -844,7 +848,7 @@ fn bgp_route_json(prefix: String, rib: &BgpRib, rpki: bool, looped: bool) -> Bgp
     BgpRouteJson {
         prefix,
         local_import: local_import_json(rib),
-        valid: rib.local_import.is_none(),
+        valid: !rib.local_import_pending(),
         best: rib.best_path,
         internal: rib.typ == BgpRibType::IBGP,
         route_type: if rib.local_import.is_some() {
@@ -1196,7 +1200,7 @@ fn write_bgp_route_line(
         buf.push(rib.rpki.origin.code());
     }
     let stale = if rib.stale { "S" } else { " " };
-    let valid = if rib.local_import.is_some() { " " } else { "*" };
+    let valid = if rib.local_import_pending() { " " } else { "*" };
     let best = path_marker(rib);
     let internal = if rib.typ == BgpRibType::IBGP {
         "i"
@@ -1221,16 +1225,22 @@ fn write_bgp_route_line(
 }
 
 fn write_local_import(buf: &mut String, rib: &BgpRib) -> std::fmt::Result {
-    if let Some(path) = &rib.local_import {
+    if let Some(candidate) = &rib.local_import {
+        let path = &candidate.path;
         writeln!(
             buf,
-            "     Local import from {} (table {}, {}), forwarding pending",
+            "     Local import from {} (table {}, {}), forwarding {}",
             path.source,
             path.table_id,
             if rib.best_path {
                 "best candidate"
             } else {
                 "alternate"
+            },
+            if !rib.local_import_pending() {
+                "installed"
+            } else {
+                "pending"
             }
         )?;
     }
@@ -2130,7 +2140,7 @@ fn write_bgp_entry_detail<V: BgpShowView>(
         let from_addr = rib
             .local_import
             .as_ref()
-            .map(|path| path.source.clone())
+            .map(|candidate| candidate.path.source.clone())
             .or_else(|| bgp.peers().addr_of(rib.ident).map(|a| a.to_string()))
             .unwrap_or_else(|| "self".to_string());
         writeln!(
@@ -2654,7 +2664,7 @@ pub(super) fn show_adj_rib_routes<P: std::fmt::Display>(
                 route_list.push(BgpRouteJson {
                     prefix: key.to_string(),
                     local_import: local_import_json(rib),
-                    valid: rib.local_import.is_none(),
+                    valid: !rib.local_import_pending(),
                     best: rib.best_path,
                     internal: rib.typ == BgpRibType::IBGP,
                     route_type: if rib.typ == BgpRibType::IBGP {

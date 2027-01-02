@@ -120,6 +120,7 @@ async fn same_rd_sources_coexist_with_both_fabric_candidates() {
         .local_import
         .as_ref()
         .unwrap()
+        .path
         .source
         .clone();
     for kind in [ImportSource::Vpn, ImportSource::Evpn] {
@@ -138,7 +139,7 @@ async fn same_rd_sources_coexist_with_both_fabric_candidates() {
     let [remaining] = dest.shard.v4.candidates(prefix) else {
         panic!("expected a single alternate")
     };
-    assert_ne!(remaining.local_import.as_ref().unwrap().source, best);
+    assert_ne!(remaining.local_import.as_ref().unwrap().path.source, best);
     assert!(remaining.best_path && !remaining.nexthop_reachable);
     assert!(dest.shard.v4.1.get(&prefix).is_none());
 }

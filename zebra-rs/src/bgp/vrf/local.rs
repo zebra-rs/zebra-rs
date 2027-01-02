@@ -47,10 +47,19 @@ pub struct LocalPath {
     pub transport: Vec<ResolvedNexthop>,
 }
 
+/// Installation belongs to one destination and one immutable publication.
+/// Replacing the publication always starts with a fresh pending candidate.
+#[derive(Debug)]
+pub struct LocalCandidate {
+    pub path: Arc<LocalPath>,
+    pub installed: bool,
+}
+
 impl LocalPath {
     fn unchanged(&self, next: &Self) -> bool {
         let (a, b) = (&self.winner, &next.winner);
         same_candidate(a, b)
+            && a.learned_from_ibgp() == b.learned_from_ibgp()
             && a.vxlan_vtep == b.vxlan_vtep
             && a.tag == b.tag
             && a.rpki == b.rpki
@@ -435,15 +444,21 @@ impl BgpVrf {
             // A local import has no usable forwarding action until the
             // destination can install the source's resolved next hop.
             rib.nexthop_reachable = false;
-            rib.local_import = Some(path);
+            rib.local_import = Some(Arc::new(LocalCandidate {
+                path,
+                installed: false,
+            }));
             Some(rib)
         });
         let Some(&id) = self.local.sources.get(&source) else {
             return;
         };
-        match prefix {
-            IpNet::V4(p) => self.shard.v4.set_pending_import(p, id, candidate),
-            IpNet::V6(p) => self.shard.v6.set_pending_import(p, id, candidate),
+        let reselect = match prefix {
+            IpNet::V4(p) => self.shard.v4.set_local_import(p, id, candidate),
+            IpNet::V6(p) => self.shard.v6.set_local_import(p, id, candidate),
+        };
+        if reselect {
+            self.reselect_unicast(prefix, BTreeSet::new());
         }
     }
 }

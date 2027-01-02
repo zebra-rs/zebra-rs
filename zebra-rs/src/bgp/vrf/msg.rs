@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
-use ipnet::{Ipv4Net, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use tokio::net::TcpStream;
 
 use bgp_packet::{AfiSafi, BgpAttr, RouteDistinguisher};
@@ -49,6 +49,9 @@ pub enum ExportTo {
     Vpn,
     /// The EVPN table, as a Type-5, when the VRF advertises them.
     Evpn,
+    /// The EVPN table, for a selected local import: see
+    /// [`BgpGlobalMsg::LocalType5`].
+    LocalEvpn,
 }
 
 impl ExportTo {
@@ -56,17 +59,26 @@ impl ExportTo {
     pub fn and(self, other: Self) -> Option<Self> {
         match (self, other) {
             (Self::Both, to) | (to, Self::Both) => Some(to),
+            (Self::LocalEvpn, Self::Evpn) | (Self::Evpn, Self::LocalEvpn) => Some(Self::LocalEvpn),
             (a, b) => (a == b).then_some(a),
         }
     }
 
     pub fn vpn(self) -> bool {
-        self != Self::Evpn
+        matches!(self, Self::Both | Self::Vpn)
     }
 
     pub fn evpn(self) -> bool {
         self != Self::Vpn
     }
+}
+
+/// A path that a VRF has for the EVPN table.
+#[derive(Debug, Clone)]
+pub struct Type5Path {
+    pub attr: BgpAttr,
+    /// As in [`BgpGlobalMsg::Export`].
+    pub via_ibgp: bool,
 }
 
 /// A locally exported VPN winner can hide a received path under the
@@ -79,6 +91,7 @@ pub enum ImportOrigin {
 
 #[derive(Debug)]
 pub struct ReceivedVpn {
+    pub via_ibgp: bool,
     pub attr: BgpAttr,
     pub label: u32,
     pub transport: Vec<ResolvedNexthop>,
@@ -453,6 +466,19 @@ pub enum BgpGlobalMsg {
         vrf: String,
         prefix: Ipv4Net,
         to: ExportTo,
+    },
+
+    /// A local import is the best path, for the EVPN table. Its Type-5
+    /// requires VXLAN, which the VRF may not use, or whose device may come and
+    /// go: the global task knows. Meanwhile `other` goes, the path that would
+    /// without the import. Both are in one message, so that neither outlives
+    /// the other. Withdrawn as an [`Self::Export`] is, or replaced by one.
+    LocalType5 {
+        vrf: String,
+        prefix: IpNet,
+        import: Type5Path,
+        other: Option<Type5Path>,
+        label: u32,
     },
 
     /// VPNv6 counterpart of [`Self::Export`] — an IPv6 unicast

@@ -381,3 +381,149 @@ async fn a_change_of_the_domains_reaches_the_running_task() {
         assert_eq!(bgp.vrf_registry["red"].label, label, "the same task");
     }
 }
+
+#[tokio::test]
+async fn local_import_type5_never_falls_back_to_the_router_id() {
+    use crate::bgp::vrf::{BgpGlobalMsg, Type5Path};
+    let mut cfg = gateway(BgpVrfEncapsulation::Vxlan);
+    cfg.gateway_pe = false;
+    let mut bgp = exporting(cfg, false);
+    for prefix in PREFIXES {
+        let attr = bgp_packet::BgpAttr {
+            med: Some(bgp_packet::Med::new(123)),
+            ..Default::default()
+        };
+        bgp.process_vrf_global_msg(BgpGlobalMsg::LocalType5 {
+            vrf: "red".into(),
+            prefix: prefix.parse().unwrap(),
+            import: Type5Path {
+                attr,
+                via_ibgp: false,
+            },
+            other: None,
+            label: 99,
+        });
+        assert!(type5(&bgp, prefix).is_none());
+    }
+    for _ in 0..2 {
+        device_added(&mut bgp);
+        set_rts(&mut bgp, [&[], &[]], [&[], &["65000:4000"]]);
+        for prefix in PREFIXES {
+            assert_vxlan(&bgp, prefix);
+            let route = type5(&bgp, prefix).unwrap();
+            assert_eq!(route_targets(&route), ["65000:4000"]);
+            assert_eq!(route.attr.med.as_ref().unwrap().med, 123);
+            assert_ne!(
+                vpn(&bgp, prefix).attr.med.as_ref().map(|m| m.med),
+                Some(123)
+            );
+        }
+        bgp.process_rib_msg(RibRx::VxlanDel { vni: L3VNI });
+        assert!(PREFIXES.iter().all(|p| type5(&bgp, p).is_none()));
+    }
+}
+
+#[tokio::test]
+async fn local_import_no_export_withdraws_only_from_ebgp_and_survives_sync() {
+    use crate::bgp::route::{evpn_vtep_tests::peer, route_sync_evpn};
+    use crate::bgp::vrf::{BgpGlobalMsg, Type5Path};
+    use bgp_packet::CommunityValue;
+
+    let mut bgp = exporting(gateway(BgpVrfEncapsulation::Vxlan), true);
+    let (external, _external_rx) = peer(&mut bgp, "10.1.1.1", true);
+    let (internal, _internal_rx) = peer(&mut bgp, "10.1.1.2", false);
+    let key = EvpnPrefix::IpPrefix {
+        eth_tag: 0,
+        prefix: PREFIXES[0].parse().unwrap(),
+    };
+    let advertised = |bgp: &Bgp, id| {
+        bgp.peers
+            .get_by_idx(id)
+            .unwrap()
+            .adj_out
+            .evpn
+            .get(&rd())
+            .is_some_and(|t| t.0.contains_key(&key))
+    };
+    let update = |bgp: &mut Bgp, suppress: bool| {
+        let mut communities = vec![65000 << 16 | 1];
+        if suppress {
+            communities.push(CommunityValue::NO_EXPORT.value());
+        }
+        bgp.process_vrf_global_msg(BgpGlobalMsg::LocalType5 {
+            vrf: "red".into(),
+            prefix: PREFIXES[0].parse().unwrap(),
+            import: Type5Path {
+                attr: bgp_packet::BgpAttr {
+                    com: Some(communities.into_iter().collect()),
+                    ..Default::default()
+                },
+                via_ibgp: false,
+            },
+            other: None,
+            label: 0,
+        });
+    };
+    update(&mut bgp, false);
+    assert!(advertised(&bgp, external));
+    update(&mut bgp, true);
+    assert!(!advertised(&bgp, external));
+    assert!(advertised(&bgp, internal));
+
+    let (mut joining, _rib) = fresh_bgp_and_rib();
+    for (addr, ebgp) in [("10.1.1.3", true), ("10.1.1.4", false)] {
+        let (id, _rx) = peer(&mut joining, addr, ebgp);
+        route_sync_evpn(
+            joining.peers.get_mut_by_idx(id).unwrap(),
+            &mut bgp.nht_install_top(),
+        );
+        assert_eq!(advertised(&joining, id), !ebgp);
+    }
+    update(&mut bgp, false);
+    assert!(advertised(&bgp, external));
+}
+
+/// A VRF whose Type-5 routes do not go over VXLAN, or not now, advertises its
+/// own network still when a leak it cannot advertise is the best path.
+#[tokio::test]
+async fn g6_the_own_type5_stays_beside_a_leak_without_vxlan() {
+    use crate::bgp::vrf::inst::local_type5_tests::own_then_leak;
+    use BgpVrfEncapsulation::{Mpls, Srv6, Vxlan};
+    let mut failed = Vec::new();
+    for prefix in PREFIXES {
+        for (encapsulation, device) in [(Mpls, false), (Srv6, false), (Vxlan, true)] {
+            let what = format!("{prefix} {encapsulation:?}");
+            let cfg = BgpVrfConfig {
+                gateway_pe: false,
+                ..gateway(encapsulation)
+            };
+            let mut bgp = exporting(cfg, device);
+            let [own, leak] = own_then_leak(prefix);
+            for msg in own {
+                bgp.process_vrf_global_msg(msg);
+            }
+            assert!(type5(&bgp, prefix).is_some(), "control {what}");
+            for msg in leak {
+                bgp.process_vrf_global_msg(msg);
+            }
+            vpn(&bgp, prefix);
+            if type5(&bgp, prefix).is_none() {
+                failed.push(what);
+                continue;
+            }
+            if !device {
+                continue;
+            }
+            // The leak goes over VXLAN; without the device, the own path
+            // goes as it did before the leak.
+            assert_vxlan(&bgp, prefix);
+            bgp.process_rib_msg(crate::rib::api::RibRx::VxlanDel { vni: 4000 });
+            if type5(&bgp, prefix).is_none() {
+                failed.push(format!("{what}, device gone"));
+            }
+            device_added(&mut bgp);
+            assert_vxlan(&bgp, prefix);
+        }
+    }
+    assert!(failed.is_empty(), "no Type-5: {failed:?}");
+}

@@ -206,6 +206,55 @@ async fn an_inter_as_hybrid_vrf_exports_every_import() {
     }
 }
 
+#[tokio::test]
+async fn local_import_requires_installation_and_keeps_the_own_vpn_path() {
+    use crate::bgp::vrf::local::{LocalCandidate, LocalPath};
+    let task = Vrf::new(Reexport::default());
+    let exporter = task.vrf.exporter();
+    let p: ipnet::Ipv4Net = PREFIXES[0].parse().unwrap();
+    let own = task.vrf.self_originated_rib(p.into(), Default::default());
+    let mut imported = own.clone();
+    imported.remote_id = LOCAL_ID_BASE;
+    imported.vrf_imported = true;
+    let mut attr = crate::bgp::inst::tag_attr_with_export_rts(
+        Default::default(),
+        &["65000:99".parse().unwrap()].into(),
+    );
+    attr.med = Some(Med::new(42));
+    imported.attr = Arc::new(attr);
+    let path = Arc::new(LocalPath {
+        source: "blue".into(),
+        table_id: 20,
+        generation: 1,
+        revision: 2,
+        winner: own.clone(),
+        transport: vec![],
+    });
+    for (installed, reachable) in [(false, true), (true, false), (true, true)] {
+        imported.nexthop_reachable = reachable;
+        imported.local_import = Some(Arc::new(LocalCandidate {
+            path: path.clone(),
+            installed,
+        }));
+        let selected = std::slice::from_ref(&imported);
+        let candidates = std::slice::from_ref(&own);
+        let routes = vrf_exports_policed(&exporter, ExportTo::Both, p, selected, candidates);
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].0, ExportTo::Vpn);
+        assert!(routes[0].1.as_ref().unwrap().attr.med.is_none());
+        assert_eq!(routes[1].0, ExportTo::LocalEvpn);
+        assert!(!routes[1].0.vpn());
+        assert_eq!(routes[1].1.is_some(), installed && reachable);
+        if let Some(Sent { attr, .. }) = &routes[1].1 {
+            assert_eq!(attr.med.as_ref().unwrap().med, 42);
+            assert!(attr.ecom.as_ref().is_none_or(|e| e.0.is_empty()));
+        }
+        let replay = vrf_exports_policed(&exporter, ExportTo::Evpn, p, selected, &[]);
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].0, ExportTo::LocalEvpn);
+    }
+}
+
 /// An import that came through a route reflector goes out as a new route of
 /// this VRF: without the reflection path (RFC 4456), by which the reflector
 /// would drop it, and with its other attributes.

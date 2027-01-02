@@ -37,7 +37,7 @@ pub use inst::{
 };
 #[cfg(test)]
 pub use msg::ExportTo;
-pub use msg::{BgpGlobalMsg, ImportSource};
+pub use msg::{BgpGlobalMsg, ImportSource, Type5Path};
 pub use policy::{VrfPolicyDir, VrfPolicyNames, VrfPolicyTable, VrfPolicyUse};
 pub use spawn::{
     BgpVrfHandle, VrfNeighborDiff, compute_vrf_diff, compute_vrf_neighbor_diff,
