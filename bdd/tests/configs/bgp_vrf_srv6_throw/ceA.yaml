@@ -1,0 +1,32 @@
+# ceA - a customer that announces the address of z2's SID with MED 1.
+interface:
+- if-name: eth0
+  ipv6:
+    address: 2001:db8:a::2/64
+router:
+  static:
+    ipv6:
+      route:
+      - prefix: fcbb:bbbb:2:40::/128
+        nexthop:
+        - address: 2001:db8:a::9
+  bgp:
+    global:
+      as: 65010
+      router-id: 10.1.1.2
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 2001:db8:a::1
+      remote-as: 65001
+      enabled: true
+      timers: {connect-retry-time: 3}
+      afi-safi:
+      - name: ipv6
+        enabled: true
+    afi-safi:
+    - name: ipv6
+      redistribute:
+        static:
+          metric: 1

@@ -41,7 +41,9 @@ use crate::rib::{Nexthop, NexthopUni};
 /// The metric of a throw route: the lowest the kernel takes for IPv6,
 /// where 0 stands for 1024. A route of the VRF to the SID's own address,
 /// one a CE advertises say, is then not taken before it, and does not
-/// draw the encapsulated packets into the VRF.
+/// draw the encapsulated packets into the VRF. Nor is it ever at this
+/// metric, where it would replace the throw route: see
+/// [`kernel_priorities`](crate::rib::route::kernel_priorities).
 pub const SID_THROW_METRIC: u32 = 1;
 
 /// The throw route of `sid` in `table_id`. It is installed under

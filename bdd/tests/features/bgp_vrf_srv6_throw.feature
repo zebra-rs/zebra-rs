@@ -26,6 +26,8 @@ Feature: A VRF's SRv6 routes forward though its IPv6 table ends in an unreachabl
 
   Config files:
   - z1.yaml, z2.yaml: the two PEs, one SID for each VRF.
+  - z1-ce.yaml: z1 with a BGP session to ceA in the VRF.
+  - ceA.yaml: ceA announces the address of z2's SID with MED 1.
   - z1-steer.yaml: z1 with a static SRv6 route in the global table.
   - z1-nobgp.yaml: z1 without BGP.
   - z1-novrf.yaml: z1 without BGP and without the VRF.
@@ -118,6 +120,33 @@ Feature: A VRF's SRv6 routes forward though its IPv6 table ends in an unreachabl
     When I apply config "z1.yaml" to namespace "z1"
     Then command "ip -6 route show vrf vrf-cust" in namespace "z1" should eventually not contain "throw fcbb:bbbb:2:: "
     And command "ip -6 route show vrf vrf-cust" in namespace "z1" should eventually contain "throw fcbb:bbbb:2:40:: "
+    And ping from "ceA" to "2001:db8:b::2" should eventually succeed
+
+  # The kernel has one route for an address and a metric, and the MED of a
+  # BGP route is its metric: at 1 the customer's would replace the throw
+  # route, draw the encapsulated packets to ceA, and leave nothing behind
+  # when it goes.
+  Scenario: A customer's route to the SID's address does not replace the throw route
+    Given the test topology exists
+    When I apply config "z1-ce.yaml" to namespace "z1"
+    And I start zebra-rs in namespace "ceA"
+    And I apply config "ceA.yaml" to namespace "ceA"
+    Then command "ip -6 route show vrf vrf-cust proto bgp" in namespace "z1" should eventually contain "via 2001:db8:a::2 dev ce1 metric "
+    And command "ip -6 route show vrf vrf-cust" in namespace "z1" should eventually contain "throw fcbb:bbbb:2:40:: dev lo proto zebra metric 1 "
+    And ping from "ceA" to "10.2.2.2" should eventually succeed
+
+  Scenario: Nor does it take the throw route along when it goes
+    Given the test topology exists
+    When I apply command "delete router static ipv6 route fcbb:bbbb:2:40::/128" in namespace "ceA"
+    Then command "ip -6 route show vrf vrf-cust proto bgp" in namespace "z1" should eventually not contain "via 2001:db8:a::2 dev ce1 metric "
+    And command "ip -6 route show vrf vrf-cust" in namespace "z1" should eventually contain "throw fcbb:bbbb:2:40:: dev lo proto zebra metric 1 "
+    And ping from "ceA" to "10.2.2.2" should eventually succeed
+
+  Scenario: The customer's session goes again
+    Given the test topology exists
+    When I stop zebra-rs in namespace "ceA"
+    And I apply config "z1.yaml" to namespace "z1"
+    Then show command "show bgp vrf vrf-cust summary" in namespace "z1" should eventually not contain "2001:db8:a::2"
     And ping from "ceA" to "2001:db8:b::2" should eventually succeed
 
   # The kernel drops the routes of a link that goes down itself. The

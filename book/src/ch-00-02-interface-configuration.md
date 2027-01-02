@@ -200,6 +200,10 @@ Mirror SID does, and the lookup by that SID starts in the VRF's table
 again. A VRF with SRv6 routes therefore has a throw route for each SID
 the SRv6 routes of the global table send to as well.
 
+Metric 1 in a VRF's IPv6 table is kept for these routes. A route of the
+VRF whose metric is 1, such as one a customer announces with MED 1, is
+installed in the kernel at 2, and so cannot replace a throw route.
+
 > **A host of the VRF can send to these SIDs itself**, since the throw
 > route does not tell its packets from the encapsulated ones. RFC 8754
 > (section 5.1) asks that a packet from outside the SR domain to a SID is

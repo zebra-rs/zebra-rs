@@ -2150,7 +2150,7 @@ impl FibHandle {
         // A floating/protected route can represent several kernel priorities.
         // Delete every path before sweeping it or installing its replacement.
         let mut priorities =
-            crate::rib::route::kernel_priorities(entry, matches!(prefix, IpNet::V6(_)));
+            crate::rib::route::kernel_priorities(entry, matches!(prefix, IpNet::V6(_)), table_id);
         priorities.sort_unstable();
         priorities.dedup();
         for priority in priorities {
@@ -2213,7 +2213,8 @@ impl FibHandle {
             self.fpm_tee(RouteOp::Del, (*prefix).into(), old, table_id)
                 .await;
         }
-        let left = installed.then(|| crate::rib::route::uncovered_priorities(old, new, false));
+        let left =
+            installed.then(|| crate::rib::route::uncovered_priorities(old, new, false, table_id));
         self.route_ipv4_del_kernel(prefix, old, table_id, left.as_deref())
             .await;
     }
@@ -2574,7 +2575,11 @@ impl FibHandle {
         }
         match &entry.nexthop {
             Nexthop::Uni(_) | Nexthop::Multi(_) => {
-                self.route_ipv6_add_uni(prefix, entry, &entry.nexthop, table_id)
+                // At its kernel priority, as the delete names it: not
+                // always its metric, in the table of a VRF.
+                let priorities = crate::rib::route::kernel_priorities(entry, true, table_id);
+                let nexthop = at_priority(entry.nexthop.clone(), priorities[0]);
+                self.route_ipv6_add_uni(prefix, entry, &nexthop, table_id)
                     .await
             }
             Nexthop::List(pro) => {
@@ -2582,7 +2587,7 @@ impl FibHandle {
                 // each at its kernel priority: IPv6 has no priority 0,
                 // and sent as it is a member at metric 0 would land at
                 // 1024, behind its own backups.
-                let priorities = crate::rib::route::kernel_priorities(entry, true);
+                let priorities = crate::rib::route::kernel_priorities(entry, true, table_id);
                 let mut ok = true;
                 let mut any = false;
                 for (member, priority) in pro.nexthops.iter().zip(priorities) {
@@ -2603,7 +2608,7 @@ impl FibHandle {
                 // protection indirection group (when allocated) so a
                 // future membership swap rewires every protected
                 // prefix at once; the backup keeps its member gid.
-                let priorities = crate::rib::route::kernel_priorities(entry, true);
+                let priorities = crate::rib::route::kernel_priorities(entry, true, table_id);
                 let primary = at_priority(protect_primary_nexthop(pro), priorities[0]);
                 let backup = at_priority(pro.backup.as_nexthop(), priorities[1]);
                 let mut ok = true;
@@ -2616,7 +2621,8 @@ impl FibHandle {
                 ok
             }
             Nexthop::Blackhole(bh) => {
-                self.route_ipv6_blackhole(prefix, entry, bh.metric, bh.kind, table_id, true)
+                let priorities = crate::rib::route::kernel_priorities(entry, true, table_id);
+                self.route_ipv6_blackhole(prefix, entry, priorities[0], bh.kind, table_id, true)
                     .await
             }
             _ => true,
@@ -2719,7 +2725,12 @@ impl FibHandle {
         let attr = RouteAttribute::Destination(RouteAddress::Inet6(prefix.addr()));
         msg.attributes.push(attr);
 
-        let attr = RouteAttribute::Priority(entry.metric);
+        // The next hop's, which the add path installed it with.
+        let attr = RouteAttribute::Priority(match nexthop {
+            Nexthop::Uni(uni) => uni.metric,
+            Nexthop::Multi(multi) => multi.metric,
+            _ => entry.metric,
+        });
         msg.attributes.push(attr);
 
         // Mirror the seg6local install: when the route was a
@@ -2876,7 +2887,8 @@ impl FibHandle {
             self.fpm_tee(RouteOp::Del, (*prefix).into(), old, table_id)
                 .await;
         }
-        let left = installed.then(|| crate::rib::route::uncovered_priorities(old, new, true));
+        let left =
+            installed.then(|| crate::rib::route::uncovered_priorities(old, new, true, table_id));
         self.route_ipv6_del_kernel(prefix, old, table_id, left.as_deref())
             .await;
     }
@@ -2900,7 +2912,7 @@ impl FibHandle {
         // id the first one through that next hop. That is the route just
         // installed in this one's place, when it sits at a lower priority
         // (a metric that changed from 0, a static that gained a backup).
-        let priorities = crate::rib::route::kernel_priorities(entry, true);
+        let priorities = crate::rib::route::kernel_priorities(entry, true, table_id);
         let del = |priority: u32| only.is_none_or(|only| only.contains(&priority));
 
         match &entry.nexthop {
