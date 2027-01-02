@@ -3077,6 +3077,7 @@ impl Bgp {
         self.register_vrf_show(name, &new_handle);
         self.vrf_registry.insert(name.to_string(), new_handle);
         self.reconcile_local_imports();
+        self.reimport_vrf(name);
         // Re-seed the respawned VRF with the colour-steering snapshot.
         self.broadcast_colour_steering();
         bgp_srv6_trace!(self.tracing, vrf = %name, "bgp: reconciled SRv6 service SID for VRF");
@@ -7475,6 +7476,7 @@ impl Bgp {
         self.register_vrf_show(name, &new_handle);
         self.vrf_registry.insert(name.to_string(), new_handle);
         self.reconcile_local_imports();
+        self.reimport_vrf(name);
         bgp_label_trace!(self.tracing, vrf = %name, label, "bgp: assigned dynamic label to VRF");
     }
 

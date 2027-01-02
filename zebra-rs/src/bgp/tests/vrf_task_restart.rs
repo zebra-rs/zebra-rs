@@ -12,10 +12,10 @@ use std::collections::BTreeSet;
 
 const PREFIXES: [&str; 2] = ["10.2.0.0/24", "2001:db8:2::/64"];
 
-/// The VRF re-exports what it imports (`inter-as-hybrid`), which shows
-/// here what its task holds.
-#[tokio::test]
-async fn a_task_started_again_imports_the_routes_already_held() {
+/// VRF red with its task running, and [`PREFIXES`] held that it imports
+/// but which arrived without reaching the task. The VRF re-exports what
+/// it imports (`inter-as-hybrid`), which shows here what its task holds.
+fn red_with_held_routes() -> Bgp {
     let (mut bgp, rib) = fresh_bgp_and_rib();
     Box::leak(Box::new(rib));
     let cfg = BgpVrfConfig {
@@ -57,8 +57,11 @@ async fn a_task_started_again_imports_the_routes_already_held() {
         bgp.local_rib
             .update_evpn("65011:4000".parse().unwrap(), prefix, held);
     }
+    bgp
+}
 
-    bgp.replace_vrf_tasks(vec!["red".to_string()], vec!["red".to_string()]);
+/// The task of red imported every held route.
+async fn assert_imported(bgp: &mut Bgp) {
     let mut exported = BTreeSet::new();
     while exported.len() < PREFIXES.len() {
         let wait = std::time::Duration::from_secs(5);
@@ -74,4 +77,30 @@ async fn a_task_started_again_imports_the_routes_already_held() {
         }
     }
     assert_eq!(exported, PREFIXES.map(String::from).into());
+}
+
+#[tokio::test]
+async fn a_task_started_again_imports_the_routes_already_held() {
+    let mut bgp = red_with_held_routes();
+    bgp.replace_vrf_tasks(vec!["red".to_string()], vec!["red".to_string()]);
+    assert_imported(&mut bgp).await;
+}
+
+/// The VRF gets its label when the RIB has granted a range, which can be
+/// after the first routes arrived.
+#[tokio::test]
+async fn a_task_started_again_for_its_label_imports_them_too() {
+    let mut bgp = red_with_held_routes();
+    let before = bgp.vrf_registry["red"].label;
+    bgp.relabel_vrf("red");
+    assert_ne!(bgp.vrf_registry["red"].label, before);
+    assert_imported(&mut bgp).await;
+}
+
+/// The same for the SRv6 SID, when the locator changes.
+#[tokio::test]
+async fn a_task_started_again_for_its_sid_imports_them_too() {
+    let mut bgp = red_with_held_routes();
+    bgp.resid_vrf("red");
+    assert_imported(&mut bgp).await;
 }
