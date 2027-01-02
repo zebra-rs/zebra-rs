@@ -660,3 +660,44 @@ async fn local_withdrawal_restores_the_vpn_route_and_ce_advertisement() {
         assert!(sent(&red), "{prefix}");
     }
 }
+
+/// The PE withdraws, and an installed leak is the best path: the tunnel to
+/// that PE goes.
+#[tokio::test]
+async fn g4_the_old_entry_goes_when_a_leak_takes_over() {
+    use super::super::local::LocalCandidate;
+    for prefix in [P4, P6] {
+        let mut red = Vrf::new();
+        red.import(prefix, "65001:1", "172.16.0.1", 16001);
+        let net = prefix.parse().unwrap();
+        let worse = attr("65001 65003 65004 65005");
+        let path = super::local_type5_tests::published(ImportSource::Evpn, prefix, worse);
+        red.vrf.local_import("core".into(), net, Some(path.clone()));
+        let rows = match net {
+            IpNet::V4(p) => red.vrf.shard.v4.candidates(p),
+            IpNet::V6(p) => red.vrf.shard.v6.candidates(p),
+        };
+        let mut row = rows
+            .iter()
+            .find(|r| r.local_import.is_some())
+            .unwrap()
+            .clone();
+        row.local_import = Some(Arc::new(LocalCandidate {
+            path,
+            installed: true,
+        }));
+        row.nexthop_reachable = true;
+        match net {
+            IpNet::V4(p) => drop(red.vrf.shard.v4.update(p, row)),
+            IpNet::V6(p) => drop(red.vrf.shard.v6.update(p, row)),
+        }
+        assert_eq!(red.fib(prefix), tunnel("172.16.0.1", 16001), "control");
+        red.withdraw_import(prefix, "65001:1");
+        let best_is_leak = match net {
+            IpNet::V4(p) => red.vrf.shard.v4.1.get(&p).map(|r| r.local_import.is_some()),
+            IpNet::V6(p) => red.vrf.shard.v6.1.get(&p).map(|r| r.local_import.is_some()),
+        };
+        assert_eq!(best_is_leak, Some(true), "control");
+        assert_ne!(red.fib(prefix), tunnel("172.16.0.1", 16001), "{prefix}");
+    }
+}

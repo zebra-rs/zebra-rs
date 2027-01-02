@@ -80,6 +80,16 @@ impl Lab {
         let mut attr = BgpAttr::new();
         attr.med = Some(Med::new(med));
         let (vrf, label, to) = ("red".to_string(), 100, self.to);
+        if to == ExportTo::LocalEvpn {
+            self.bgp.process_vrf_global_msg(BgpGlobalMsg::LocalType5 {
+                vrf,
+                prefix: prefix.parse().unwrap(),
+                import: crate::bgp::vrf::Type5Path { attr, via_ibgp },
+                other: None,
+                label,
+            });
+            return;
+        }
         self.bgp
             .process_vrf_global_msg(match prefix.parse().unwrap() {
                 IpNet::V4(prefix) => BgpGlobalMsg::Export {

@@ -241,11 +241,11 @@ async fn local_import_requires_installation_and_keeps_the_own_vpn_path() {
         let routes = vrf_exports_policed(&exporter, ExportTo::Both, p, selected, candidates);
         assert_eq!(routes.len(), 2);
         assert_eq!(routes[0].0, ExportTo::Vpn);
-        assert!(routes[0].1.as_ref().unwrap().0.med.is_none());
+        assert!(routes[0].1.as_ref().unwrap().attr.med.is_none());
         assert_eq!(routes[1].0, ExportTo::LocalEvpn);
         assert!(!routes[1].0.vpn());
         assert_eq!(routes[1].1.is_some(), installed && reachable);
-        if let Some((attr, _)) = &routes[1].1 {
+        if let Some(Sent { attr, .. }) = &routes[1].1 {
             assert_eq!(attr.med.as_ref().unwrap().med, 42);
             assert!(attr.ecom.as_ref().is_none_or(|e| e.0.is_empty()));
         }

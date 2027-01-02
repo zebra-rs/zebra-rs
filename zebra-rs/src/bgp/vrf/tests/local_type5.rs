@@ -131,6 +131,7 @@ impl Task {
                 }
                 BgpGlobalMsg::WithdrawExport { to, .. }
                 | BgpGlobalMsg::WithdrawExportV6 { to, .. } => (to, None),
+                BgpGlobalMsg::LocalType5 { import, .. } => (ExportTo::Evpn, Some(import.attr)),
                 _ => continue,
             };
             let med = attr.as_ref().map(|a| a.med.as_ref().map_or(0, |m| m.med));
@@ -299,7 +300,7 @@ async fn f5_type5_of_a_leaked_core_route_names_the_core() {
 async fn f6_a_replay_of_the_same_publication_changes_nothing() {
     for prefix in PREFIXES {
         let mut task = Task::new("tenant", 20, gateway());
-        let path = published(Evpn, prefix, attr(LOCAL, None));
+        let path = published(Vpn, prefix, attr(LOCAL, None));
         task.local_import("core", prefix, Some(path.clone()));
         task.install(prefix, 0);
         assert_eq!(task.told(), (None, Some(LOCAL)), "control {prefix}");
@@ -354,6 +355,9 @@ impl Fabric {
             } => (to, Some(attr), via_ibgp),
             BgpGlobalMsg::WithdrawExport { to, .. } | BgpGlobalMsg::WithdrawExportV6 { to, .. } => {
                 (to, None, false)
+            }
+            BgpGlobalMsg::LocalType5 { import, .. } => {
+                (ExportTo::Evpn, Some(import.attr), import.via_ibgp)
             }
             _ => return false,
         };
@@ -461,4 +465,171 @@ async fn replacement_needs_its_own_installation() {
             assert_eq!(task.told(), (None, Some(OTHER)));
         }
     }
+}
+
+/// The last export to the VPN or the EVPN table since: its MED and whether it
+/// is kept from iBGP peers, or `None` for a withdrawal.
+fn last(task: &mut Task, evpn: bool) -> Option<(u32, bool)> {
+    let of = |to: ExportTo| if evpn { to.evpn() } else { to.vpn() };
+    let mut last = Err("nothing exported");
+    while let Ok(msg) = task.rx.try_recv() {
+        match msg {
+            BgpGlobalMsg::Export {
+                to, attr, via_ibgp, ..
+            }
+            | BgpGlobalMsg::ExportV6 {
+                to, attr, via_ibgp, ..
+            } if of(to) => last = Ok(Some((attr.med.map_or(0, |m| m.med), via_ibgp))),
+            BgpGlobalMsg::WithdrawExport { to, .. } | BgpGlobalMsg::WithdrawExportV6 { to, .. }
+                if of(to) =>
+            {
+                last = Ok(None)
+            }
+            BgpGlobalMsg::LocalType5 { import, .. } if evpn => {
+                let med = import.attr.med.map_or(0, |m| m.med);
+                last = Ok(Some((med, import.via_ibgp)))
+            }
+            _ => {}
+        }
+    }
+    last.unwrap()
+}
+
+/// Only a fabric route an iBGP peer sent is kept from the iBGP peers of the
+/// fabric when it is leaked, not one from the core or from an iBGP CE.
+#[tokio::test]
+async fn g2_a_leak_from_the_core_or_a_ce_goes_to_ibgp_peers() {
+    let mut failed = Vec::new();
+    for prefix in PREFIXES {
+        let fabric = published(Evpn, prefix, attr(LOCAL, None));
+        let core = published(Vpn, prefix, attr(LOCAL, None));
+        let mut winner = core.winner.clone();
+        winner.typ = crate::bgp::route::BgpRibType::IBGP;
+        (winner.vrf_imported, winner.via_ibgp, winner.remote_id) = (false, false, 0);
+        let ce = Arc::new(LocalPath {
+            source: core.source.clone(),
+            table_id: core.table_id,
+            winner,
+            generation: core.generation,
+            revision: core.revision,
+            transport: core.transport.clone(),
+        });
+        for (what, path, kept) in [
+            ("fabric", fabric, true),
+            ("core", core, false),
+            ("CE", ce, false),
+        ] {
+            let mut task = Task::new("tenant", 20, Reexport::default());
+            task.local_import("core", prefix, Some(path));
+            task.install(prefix, 0);
+            let got = last(&mut task, true);
+            if got != Some((LOCAL, kept)) {
+                failed.push((prefix, what, got));
+            }
+        }
+        // The same core route, imported by a gateway directly.
+        let mut task = Task::new("tenant", 20, gateway());
+        task.import("65011:1", Vpn, prefix, attr(LOCAL, None));
+        assert_eq!(last(&mut task, true), Some((LOCAL, false)), "control");
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Beside a leak that iBGP peers may not have, the VRF's own route is sent.
+#[tokio::test]
+async fn g3_the_own_type5_stays_beside_a_leak_from_ibgp() {
+    for prefix in PREFIXES {
+        let mut task = Task::new("tenant", 20, Reexport::default());
+        task.network(prefix);
+        assert_eq!(last(&mut task, true), Some((0, false)), "control {prefix}");
+        let path = published(Evpn, prefix, attr(LOCAL, None));
+        task.local_import("core", prefix, Some(path));
+        task.install(prefix, 65000);
+        assert_eq!(last(&mut task, true), Some((0, false)), "{prefix}");
+    }
+}
+
+/// A fabric route still goes to the core when a leak is the best path.
+#[tokio::test]
+async fn g7_a_fabric_route_is_relayed_beside_a_leak() {
+    let hybrid = Reexport {
+        inter_as_hybrid: true,
+        ..Default::default()
+    };
+    let mut failed = Vec::new();
+    for prefix in PREFIXES {
+        for (what, reexport) in [("gateway", gateway()), ("hybrid", hybrid)] {
+            let mut task = Task::new("tenant", 20, reexport);
+            task.import("65012:1", Evpn, prefix, attr(OTHER, None));
+            assert_eq!(last(&mut task, false), Some((OTHER, false)), "control");
+            let path = published(Evpn, prefix, attr(LOCAL, None));
+            task.local_import("core", prefix, Some(path));
+            task.install(prefix, 65000);
+            let got = last(&mut task, false);
+            if got != Some((OTHER, false)) {
+                failed.push((prefix, what, got));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// With a leak as the best path, a VPN route from an iBGP peer still goes to
+/// the VPN's eBGP peers, and to them alone.
+#[tokio::test]
+async fn g7_a_vpn_route_from_ibgp_stays_restricted_beside_a_leak() {
+    for prefix in PREFIXES {
+        let hybrid = Reexport {
+            inter_as_hybrid: true,
+            ..Default::default()
+        };
+        let mut task = Task::new("tenant", 20, hybrid);
+        task.import("65012:1", Vpn, prefix, attr(OTHER, None));
+        assert_eq!(last(&mut task, false), Some((OTHER, true)), "control");
+        let path = published(Evpn, prefix, attr(LOCAL, None));
+        task.local_import("core", prefix, Some(path));
+        task.install(prefix, 65000);
+        assert!(task.local_row(prefix).is_some(), "control");
+        assert_eq!(last(&mut task, false), Some((OTHER, true)), "{prefix}");
+    }
+}
+
+/// An export policy that denies the leak leaves the VRF's own route.
+#[tokio::test]
+async fn g6_the_own_type5_stays_beside_a_leak_the_policy_denies() {
+    use crate::bgp::vrf::{VrfPolicyDir, VrfPolicyTable, VrfPolicyUse};
+    use crate::policy::{NumericMatch, PolicyAction, PolicyList};
+    let at = VrfPolicyUse::new(VrfPolicyTable::Evpn, VrfPolicyDir::Export);
+    for prefix in PREFIXES {
+        for (denied, want) in [(LOCAL, 0), (LOCAL + 1, LOCAL)] {
+            let mut task = Task::new("tenant", 20, Reexport::default());
+            task.network(prefix);
+            let mut list = PolicyList::default();
+            let deny = list.entry(5);
+            deny.action = PolicyAction::Deny;
+            deny.match_med = Some(NumericMatch::Eq(denied));
+            list.entry(10).action = PolicyAction::Permit;
+            Arc::make_mut(&mut task.vrf.policies).bind(&[(at, "P".into())].into());
+            assert!(Arc::make_mut(&mut task.vrf.policies).resolve(at, "P", Some(list)));
+            let path = published(Vpn, prefix, attr(LOCAL, None));
+            task.local_import("core", prefix, Some(path));
+            task.install(prefix, 65000);
+            assert_eq!(last(&mut task, true), Some((want, false)), "{prefix}");
+        }
+    }
+}
+
+/// What a VRF with the network `prefix` tells the default instance, and what
+/// it does when an installed leak of `prefix` is the best path.
+pub(in crate::bgp) fn own_then_leak(prefix: &str) -> [Vec<BgpGlobalMsg>; 2] {
+    let mut task = Task::new("red", 20, Reexport::default());
+    task.network(prefix);
+    let own = std::iter::from_fn(|| task.rx.try_recv().ok()).collect();
+    let path = published(Vpn, prefix, attr(LOCAL, None));
+    task.local_import("core", prefix, Some(path));
+    task.install(prefix, 65000);
+    [
+        own,
+        std::iter::from_fn(|| task.rx.try_recv().ok()).collect(),
+    ]
 }

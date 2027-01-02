@@ -31,7 +31,7 @@ use super::super::store::BgpAttrStore;
 use super::super::update_group::UpdateGroupMap;
 use super::super::vrf_config::Reexport;
 use super::domains::Domains;
-use super::msg::{BgpGlobalMsg, BgpVrfMsg, ExportTo, ImportSource};
+use super::msg::{BgpGlobalMsg, BgpVrfMsg, ExportTo, ImportSource, Type5Path};
 use super::policy::{
     PolicyRoute, VrfPolicies, VrfPolicyDir, VrfPolicyNames, VrfPolicyTable, VrfPolicyUse,
 };
@@ -600,6 +600,18 @@ pub fn vrf_emit_withdraw_v6(exporter: &VrfExporter, prefix: ipnet::Ipv6Net, to: 
     });
 }
 
+/// Send a `BgpGlobalMsg::LocalType5` for `prefix`.
+fn vrf_emit_local_type5(exporter: &VrfExporter, prefix: ipnet::IpNet, mut sent: Sent) {
+    let other = sent.other.take().map(|other| other.type5());
+    let _ = exporter.tx.send(BgpGlobalMsg::LocalType5 {
+        vrf: exporter.name.clone(),
+        prefix,
+        import: sent.type5(),
+        other,
+        label: exporter.label,
+    });
+}
+
 /// A path a VRF exports: the attributes, and what else of the path the
 /// export policy can match.
 struct Exported<'a> {
@@ -609,10 +621,37 @@ struct Exported<'a> {
     rpki: crate::rpki::Validity,
     /// Not for iBGP peers: see [`BgpRib::via_ibgp`].
     via_ibgp: bool,
+    /// For [`ExportTo::LocalEvpn`]: what goes while VXLAN is not there.
+    other: Option<Box<Exported<'a>>>,
 }
 
-/// What a VRF exports to a table: the attributes and [`BgpRib::via_ibgp`].
-type Sent<'a> = (Cow<'a, bgp_packet::BgpAttr>, bool);
+/// What a VRF exports to a table, after the export policy.
+struct Sent<'a> {
+    attr: Cow<'a, bgp_packet::BgpAttr>,
+    /// See [`BgpRib::via_ibgp`].
+    via_ibgp: bool,
+    /// As in [`Exported`].
+    other: Option<Box<Sent<'a>>>,
+}
+
+impl<'a> From<Exported<'a>> for Sent<'a> {
+    fn from(path: Exported<'a>) -> Self {
+        Self {
+            attr: path.attr,
+            via_ibgp: path.via_ibgp,
+            other: path.other.map(|other| Box::new((*other).into())),
+        }
+    }
+}
+
+impl Sent<'_> {
+    fn type5(self) -> Type5Path {
+        Type5Path {
+            attr: self.attr.into_owned(),
+            via_ibgp: self.via_ibgp,
+        }
+    }
+}
 
 impl<'a> Exported<'a> {
     fn new(path: &BgpRib, attr: Cow<'a, bgp_packet::BgpAttr>) -> Self {
@@ -622,6 +661,7 @@ impl<'a> Exported<'a> {
             tag: path.tag,
             rpki: path.rpki,
             via_ibgp: false,
+            other: None,
         }
     }
 }
@@ -648,23 +688,30 @@ fn from_ibgp_in(path: &BgpRib, table: ImportSource) -> bool {
     path.vrf_imported && path.via_ibgp && import_source_of(path.remote_id) == Some(table)
 }
 
-/// The best of the paths an `inter-as-hybrid` VRF can export to `table` for
-/// all peers: its own, and the imports but those that iBGP peers sent there.
-fn best_beside_ibgp<P: prefix_trie::Prefix + Copy>(
+/// The best of the paths the VRF can export to `table`: its own, and the
+/// imports [`Reexport`] sends there, without the looped ones. One for all
+/// peers goes before those that iBGP peers sent there (`true`).
+fn best_export<P: prefix_trie::Prefix + Copy>(
     exporter: &VrfExporter,
     table: ImportSource,
     candidates: &[BgpRib],
     med: MedPolicy,
-) -> Option<usize> {
-    LocalRibTable::<P>::best_matching(candidates, med, |r| {
+) -> Option<(usize, bool)> {
+    let eligible = |r: &BgpRib| {
         let exported = !r.vrf_imported
             || import_source_of(r.remote_id).is_some_and(|src| match table {
                 ImportSource::Vpn => exporter.reexport.to_vpn(src),
                 ImportSource::Evpn => exporter.reexport.to_evpn(src),
             });
-        exported && !from_ibgp_in(r, table) && r.nexthop_reachable
+        let looped = r.vrf_imported && exporter.domains.is_some_and(|d| d.looped(&r.attr));
+        exported && !looped && r.nexthop_reachable
+    };
+    [false, true].into_iter().find_map(|from_ibgp| {
+        let (best, _) = LocalRibTable::<P>::best_matching(candidates, med, |r| {
+            eligible(r) && from_ibgp_in(r, table) == from_ibgp
+        })?;
+        Some((best, from_ibgp))
     })
-    .map(|(i, _)| i)
 }
 
 /// What a VRF exports for a prefix whose candidates changed: for each
@@ -681,7 +728,7 @@ fn best_beside_ibgp<P: prefix_trie::Prefix + Copy>(
 ///
 /// A VPN route that an iBGP peer sent goes from an `inter-as-hybrid` VRF to
 /// the VPN table for eBGP peers alone ([`BgpRib::via_ibgp`]), and only if the
-/// VRF has no other path for the prefix ([`best_beside_ibgp`]), even where the
+/// VRF has no other path for the prefix ([`best_export`]), even where the
 /// other one is not the best. Two ASBRs of one AS can each find the other's
 /// copy better than what the other AS sent them. With the best path alone,
 /// both would take their own copy back, and send it again once the other's is
@@ -720,46 +767,50 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
         let attr = Cow::Owned((*own.attr).clone());
         Some(Exported::new(own, leave(attr, None)))
     };
-    if let Some(local) = &winner.local_import {
-        // As with a looped fabric import, keep the independent own path
-        // in both tables. It has no local-import VXLAN requirement.
-        if exporter.domains.is_some_and(|d| d.looped(&winner.attr)) {
-            return vec![(ExportTo::Both, export(false))];
-        }
-        let evpn = if winner.local_import_pending() {
-            None
+    // The path for `table` where the best one is not it, or not for all
+    // peers.
+    let beside = |table| {
+        let (best, from_ibgp) = best_export::<P>(exporter, table, candidates, exporter.med)?;
+        let best = &candidates[best];
+        let (attr, from) = if best.vrf_imported {
+            let attr = attr_for_reexport(&best.attr);
+            (attr, import_source_of(best.remote_id))
         } else {
-            // The local candidate ID names a VRF, not the original SAFI.
-            // Keep the source domain and iBGP restriction across the leak.
-            let source = &local.path.winner;
-            let from = if source.vrf_imported {
-                import_source_of(source.remote_id)
-            } else {
-                None
-            };
-            let attr = Cow::Owned(attr_for_reexport(&winner.attr));
-            let mut path = Exported::new(winner, leave(attr, from));
-            path.via_ibgp = source.learned_from_ibgp();
-            Some(path)
+            ((*best.attr).clone(), None)
         };
-        return vec![(ExportTo::Vpn, export(false)), (ExportTo::LocalEvpn, evpn)];
-    }
-    let beside_ibgp = |table| {
-        let other = best_beside_ibgp::<P>(exporter, table, candidates, exporter.med);
-        match other.map(|i| &candidates[i]) {
-            Some(path) if path.vrf_imported => {
-                let attr = Cow::Owned(attr_for_reexport(&path.attr));
-                Exported::new(path, leave(attr, import_source_of(path.remote_id)))
-            }
-            Some(own) => Exported::new(own, leave(Cow::Owned((*own.attr).clone()), None)),
-            None => {
-                let attr = Cow::Owned(attr_for_reexport(&winner.attr));
-                let mut path = Exported::new(winner, leave(attr, from));
-                path.via_ibgp = true;
-                path
-            }
-        }
+        let mut path = Exported::new(best, leave(Cow::Owned(attr), from));
+        path.via_ibgp = from_ibgp;
+        Some(path)
     };
+    if let Some(local) = &winner.local_import {
+        // A local import goes to the EVPN table alone, and a looped one to
+        // neither. The VRF's other paths go where they would without it.
+        let vpn = (ExportTo::Vpn, beside(ImportSource::Vpn));
+        if exporter.domains.is_some_and(|d| d.looped(&winner.attr)) {
+            return vec![vpn, (ExportTo::Evpn, beside(ImportSource::Evpn))];
+        }
+        if winner.local_import_pending() {
+            return vec![vpn, (ExportTo::LocalEvpn, None)];
+        }
+        // The local candidate ID names a VRF, not the original SAFI. Keep the
+        // source domain and, for a route of the fabric, the iBGP restriction
+        // across the leak.
+        let source = &local.path.winner;
+        let from = source
+            .vrf_imported
+            .then(|| import_source_of(source.remote_id))
+            .flatten();
+        let attr = Cow::Owned(attr_for_reexport(&winner.attr));
+        let mut import = Exported::new(winner, leave(attr, from));
+        import.via_ibgp = from_ibgp_in(source, ImportSource::Evpn);
+        let other = beside(ImportSource::Evpn);
+        // As in the fabric's own case below: first what is for all peers.
+        if import.via_ibgp && other.as_ref().is_some_and(|other| !other.via_ibgp) {
+            return vec![vpn, (ExportTo::Evpn, other)];
+        }
+        import.other = other.map(Box::new);
+        return vec![vpn, (ExportTo::LocalEvpn, Some(import))];
+    }
     let (vpn, evpn) = relay_sides(exporter, winner);
     let back = |relayed, table| relayed && from_ibgp_in(winner, table);
     let vpn_back = back(vpn, ImportSource::Vpn);
@@ -768,11 +819,7 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
         return vec![(ExportTo::Both, export(vpn))];
     }
     let side = |relayed, back, table| {
-        if back {
-            Some(beside_ibgp(table))
-        } else {
-            export(relayed)
-        }
+        if back { beside(table) } else { export(relayed) }
     };
     vec![
         (ExportTo::Vpn, side(vpn, vpn_back, ImportSource::Vpn)),
@@ -782,7 +829,8 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
 
 /// [`vrf_exports`] to the tables of `only`, through the export policies of
 /// the VRF: the attributes each table gets, or `None` to withdraw, which is
-/// also what a route the policy denies comes to.
+/// also what a route the policy denies comes to. Where it denies a local
+/// import, the VRF's other path goes.
 fn vrf_exports_policed<'a, P: prefix_trie::Prefix + Copy + Into<ipnet::IpNet>>(
     exporter: &VrfExporter,
     only: ExportTo,
@@ -794,7 +842,7 @@ fn vrf_exports_policed<'a, P: prefix_trie::Prefix + Copy + Into<ipnet::IpNet>>(
     if !exporter.policies.any_export() {
         return exports
             .into_iter()
-            .filter_map(|(to, path)| Some((to.and(only)?, path.map(|p| (p.attr, p.via_ibgp)))))
+            .filter_map(|(to, path)| Some((to.and(only)?, path.map(Sent::from))))
             .collect();
     }
     let prefix = prefix.into();
@@ -808,21 +856,36 @@ fn vrf_exports_policed<'a, P: prefix_trie::Prefix + Copy + Into<ipnet::IpNet>>(
                 continue;
             };
             let at = VrfPolicyUse::new(VrfPolicyTable::of(prefix, source), VrfPolicyDir::Export);
-            let attr = path.as_ref().and_then(|path| {
-                if !exporter.policies.is_bound(at) {
-                    return Some((path.attr.clone(), path.via_ibgp));
-                }
-                let route = PolicyRoute {
-                    source_vrf: None,
-                    attr: path.attr.clone().into_owned(),
-                    weight: path.weight,
-                    tag: path.tag,
-                    rpki: path.rpki,
+            let policed = |path: &Exported<'a>| {
+                let attr = if exporter.policies.is_bound(at) {
+                    let route = PolicyRoute {
+                        source_vrf: None,
+                        attr: path.attr.clone().into_owned(),
+                        weight: path.weight,
+                        tag: path.tag,
+                        rpki: path.rpki,
+                    };
+                    Cow::Owned(exporter.policies.apply(at, prefix, route)?.attr)
+                } else {
+                    path.attr.clone()
                 };
-                let permitted = exporter.policies.apply(at, prefix, route)?;
-                Some((Cow::Owned(permitted.attr), path.via_ibgp))
+                Some(Sent {
+                    attr,
+                    via_ibgp: path.via_ibgp,
+                    other: None,
+                })
+            };
+            let other = path.as_ref().and_then(|path| path.other.as_deref());
+            let other = other.and_then(policed);
+            out.push(match path.as_ref().and_then(policed) {
+                Some(mut sent) => {
+                    sent.other = other.map(Box::new);
+                    (side, Some(sent))
+                }
+                // A local import that is denied is as good as none.
+                None if other.is_some() => (ExportTo::Evpn, other),
+                None => (side, None),
             });
-            out.push((side, attr));
         }
     }
     out
@@ -861,7 +924,10 @@ fn vrf_export_to_v4(
 ) {
     for (to, sent) in vrf_exports_policed(exporter, only, prefix, selected, candidates) {
         match sent {
-            Some((attr, via_ibgp)) => vrf_emit_export(exporter, prefix, &attr, to, via_ibgp),
+            Some(sent) if to == ExportTo::LocalEvpn => {
+                vrf_emit_local_type5(exporter, prefix.into(), sent)
+            }
+            Some(sent) => vrf_emit_export(exporter, prefix, &sent.attr, to, sent.via_ibgp),
             None => vrf_emit_withdraw(exporter, prefix, to),
         }
     }
@@ -877,7 +943,10 @@ fn vrf_export_to_v6(
 ) {
     for (to, sent) in vrf_exports_policed(exporter, only, prefix, selected, candidates) {
         match sent {
-            Some((attr, via_ibgp)) => vrf_emit_export_v6(exporter, prefix, &attr, to, via_ibgp),
+            Some(sent) if to == ExportTo::LocalEvpn => {
+                vrf_emit_local_type5(exporter, prefix.into(), sent)
+            }
+            Some(sent) => vrf_emit_export_v6(exporter, prefix, &sent.attr, to, sent.via_ibgp),
             None => vrf_emit_withdraw_v6(exporter, prefix, to),
         }
     }
@@ -1176,8 +1245,11 @@ fn med_change<P: prefix_trie::Prefix + Copy>(
         let (vpn, evpn) = relay_sides(exporter, winner);
         let own = best_own::<P>(paths, previous) != best_own::<P>(paths, current);
         let moved = |relayed, table| {
-            let beside = |med| best_beside_ibgp::<P>(exporter, table, paths, med);
-            if relayed {
+            let beside = |med| best_export::<P>(exporter, table, paths, med);
+            // See `vrf_exports`.
+            if winner.local_import.is_some() {
+                beside(previous) != beside(current)
+            } else if relayed {
                 from_ibgp_in(winner, table) && beside(previous) != beside(current)
             } else {
                 own
@@ -5268,7 +5340,7 @@ mod gateway_pe_tests;
 
 #[cfg(test)]
 #[path = "tests/local_type5.rs"]
-mod local_type5_tests;
+pub(in crate::bgp) mod local_type5_tests;
 
 #[cfg(test)]
 #[path = "tests/hybrid_ibgp.rs"]

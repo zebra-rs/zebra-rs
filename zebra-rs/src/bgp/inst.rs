@@ -1091,12 +1091,16 @@ pub struct EviConfig {
 /// its tag and its subtype (`Bgp::redist_origination`).
 type RedistCost = (u32, u32, crate::rib::RibSubType);
 
-/// A held export retains both its VXLAN requirement and its iBGP restriction.
+/// A path of a VRF that its Type-5 is made of, and made of again when what it
+/// is made with changes.
 struct VrfType5 {
     attr: std::sync::Arc<bgp_packet::BgpAttr>,
     label: u32,
-    local_import: bool,
     via_ibgp: bool,
+    /// The path is a local import, and goes over VXLAN or not at all.
+    local_import: bool,
+    /// What goes in the place of a local import while VXLAN is not there.
+    other: Option<Box<VrfType5>>,
 }
 
 pub struct Bgp {
@@ -9646,9 +9650,20 @@ impl Bgp {
         net: ipnet::IpNet,
         attr: &bgp_packet::BgpAttr,
         label: u32,
-        local_import: bool,
         via_ibgp: bool,
     ) {
+        let attr = self.shard.intern(attr.clone());
+        let route = VrfType5 {
+            attr,
+            label,
+            via_ibgp,
+            local_import: false,
+            other: None,
+        };
+        self.hold_vrf_type5(vrf, net, route);
+    }
+
+    fn hold_vrf_type5(&mut self, vrf: &str, net: ipnet::IpNet, route: VrfType5) {
         let advertise = self.vrfs.get(vrf).is_some_and(|c| match net {
             ipnet::IpNet::V4(_) => c.evpn_advertise_v4,
             ipnet::IpNet::V6(_) => c.evpn_advertise_v6,
@@ -9656,16 +9671,8 @@ impl Bgp {
         if !advertise {
             return;
         }
-        let attr = self.shard.intern(attr.clone());
-        self.vrf_type5.entry(vrf.to_string()).or_default().insert(
-            net,
-            VrfType5 {
-                attr,
-                label,
-                local_import,
-                via_ibgp,
-            },
-        );
+        let held = self.vrf_type5.entry(vrf.to_string()).or_default();
+        held.insert(net, route);
         self.originate_vrf_type5(vrf, net);
     }
 
@@ -9701,10 +9708,12 @@ impl Bgp {
     ///
     /// The fabric of a gateway PE cannot use the core's encapsulation, so
     /// without its L3VNI, router MAC or VTEP it has no Type-5: one that was
-    /// there is withdrawn. The VXLAN device's arrival brings it back.
+    /// there is withdrawn. The VXLAN device's arrival brings it back. Nor has
+    /// a local import one without them, in any VRF; the VRF's other path goes
+    /// then, if it has one.
     fn originate_vrf_type5(&mut self, vrf: &str, net: ipnet::IpNet) {
         let held = self.vrf_type5.get(vrf).and_then(|t| t.get(&net));
-        let (Some(route), Some(cfg)) = (held, self.vrfs.get(vrf)) else {
+        let (Some(mut route), Some(cfg)) = (held, self.vrfs.get(vrf)) else {
             return;
         };
         let Some(rd) = cfg.rd else {
@@ -9712,11 +9721,18 @@ impl Bgp {
         };
         let (label, vxlan) = match self.vxlan_type5(vrf) {
             Some((l3vni, vtep, rmac)) => (l3vni, Some((vtep, rmac))),
-            None if cfg.gateway_pe || route.local_import => {
-                self.evpn_withdraw_type5(rd, net);
-                return;
+            None => {
+                let instead = match &route.other {
+                    Some(other) if route.local_import => Some(&**other),
+                    _ => Some(route).filter(|route| !route.local_import),
+                };
+                let Some(instead) = instead.filter(|_| !cfg.gateway_pe) else {
+                    self.evpn_withdraw_type5(rd, net);
+                    return;
+                };
+                route = instead;
+                (route.label, None)
             }
-            None => (route.label, None),
         };
         let via_ibgp = route.via_ibgp;
         let mut attr = (*route.attr).clone();
@@ -9753,6 +9769,34 @@ impl Bgp {
     fn process_vrf_global_msg(&mut self, msg: super::vrf::BgpGlobalMsg) {
         match msg {
             super::vrf::BgpGlobalMsg::Local(update) => self.local_imports.publish(update),
+            super::vrf::BgpGlobalMsg::LocalType5 {
+                vrf,
+                prefix,
+                import,
+                other,
+                label,
+            } => {
+                // As for an `Export`.
+                let rd = self.vrfs.get(&vrf).and_then(|cfg| cfg.rd);
+                if rd.is_none() || self.vrf_there(&vrf).is_none() {
+                    return;
+                }
+                let mut held = |path: super::vrf::Type5Path, local_import| {
+                    let mut attr = path.attr;
+                    clear_learned_forwarding_attrs(&mut attr);
+                    VrfType5 {
+                        attr: self.shard.intern(attr),
+                        label,
+                        via_ibgp: path.via_ibgp,
+                        local_import,
+                        other: None,
+                    }
+                };
+                let other = other.map(|path| Box::new(held(path, false)));
+                let mut route = held(import, true);
+                route.other = other;
+                self.hold_vrf_type5(&vrf, prefix, route);
+            }
             super::vrf::BgpGlobalMsg::Export {
                 vrf,
                 prefix,
@@ -9789,14 +9833,7 @@ impl Bgp {
                 let mut attr = attr;
                 clear_learned_forwarding_attrs(&mut attr);
                 if to.evpn() {
-                    self.export_vrf_type5(
-                        &vrf,
-                        ipnet::IpNet::V4(prefix),
-                        &attr,
-                        label,
-                        to == super::vrf::ExportTo::LocalEvpn,
-                        via_ibgp,
-                    );
+                    self.export_vrf_type5(&vrf, ipnet::IpNet::V4(prefix), &attr, label, via_ibgp);
                 }
                 if !to.vpn() {
                     return;
@@ -9988,14 +10025,7 @@ impl Bgp {
                 let mut attr = attr;
                 clear_learned_forwarding_attrs(&mut attr);
                 if to.evpn() {
-                    self.export_vrf_type5(
-                        &vrf,
-                        ipnet::IpNet::V6(prefix),
-                        &attr,
-                        label,
-                        to == super::vrf::ExportTo::LocalEvpn,
-                        via_ibgp,
-                    );
+                    self.export_vrf_type5(&vrf, ipnet::IpNet::V6(prefix), &attr, label, via_ibgp);
                 }
                 if !to.vpn() {
                     return;

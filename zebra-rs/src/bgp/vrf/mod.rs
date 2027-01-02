@@ -35,7 +35,9 @@ pub use inst::{
     VrfExporter, VrfImportDispatcher, dispatch_mup, dispatch_mup_segment, dispatch_mup_session,
     vrf_export_best_v4, vrf_export_best_v6, withdraw_mup_segment, withdraw_mup_session,
 };
-pub use msg::{BgpGlobalMsg, ExportTo, ImportSource};
+#[cfg(test)]
+pub use msg::ExportTo;
+pub use msg::{BgpGlobalMsg, ImportSource, Type5Path};
 pub use policy::{VrfPolicyDir, VrfPolicyNames, VrfPolicyTable, VrfPolicyUse};
 pub use spawn::{
     BgpVrfHandle, VrfNeighborDiff, compute_vrf_diff, compute_vrf_neighbor_diff,

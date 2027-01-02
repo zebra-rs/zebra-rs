@@ -1271,14 +1271,13 @@ pub(crate) fn vrf_winner_transport_v6<'a>(
 /// is `None`, so this is plain IPv4 unicast install (VPNv4 / EVPN take
 /// other paths).
 pub(super) fn fib_install_v4(bgp: &mut super::peer::BgpTop, prefix: Ipv4Net, selected: &[BgpRib]) {
-    // The selected leak already has its own installed forwarding action.
-    // It has no ordinary BGP next hop, which would turn this into a delete.
-    if selected
-        .first()
-        .is_some_and(|r| r.local_import.is_some() && !r.local_import_pending())
-    {
-        return;
-    }
+    // A selected local import has a forwarding action of its own, which is
+    // not installed here. The entry of the path that was selected before is
+    // deleted: it would lead to a next hop that may have withdrawn.
+    let selected = match selected.first() {
+        Some(best) if best.local_import.is_some() => &[],
+        _ => selected,
+    };
     let best = table_map_apply(
         &bgp.local_rib.table_map,
         *bgp.router_id,
@@ -1571,14 +1570,13 @@ pub(super) fn fib_installable_v6(
 /// `rd == None` v6 winners in a VRF (imported VPNv6 labelled entry vs
 /// CE plain entry), and plain v6 unicast install on the global instance.
 pub(super) fn fib_install_v6(bgp: &mut super::peer::BgpTop, prefix: Ipv6Net, selected: &[BgpRib]) {
-    // The selected leak already has its own installed forwarding action.
-    // It has no ordinary BGP next hop, which would turn this into a delete.
-    if selected
-        .first()
-        .is_some_and(|r| r.local_import.is_some() && !r.local_import_pending())
-    {
-        return;
-    }
+    // A selected local import has a forwarding action of its own, which is
+    // not installed here. The entry of the path that was selected before is
+    // deleted: it would lead to a next hop that may have withdrawn.
+    let selected = match selected.first() {
+        Some(best) if best.local_import.is_some() => &[],
+        _ => selected,
+    };
     let best = table_map_apply(
         &bgp.local_rib.table_map,
         *bgp.router_id,
