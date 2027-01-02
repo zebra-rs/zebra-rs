@@ -118,3 +118,89 @@ fn ipv6_pages_respect_the_peer_limit_and_preserve_addpath_ids() {
     assert_eq!(pages.len(), 1);
     assert!(pages[0].len() > BGP_PACKET_LEN);
 }
+
+#[tokio::test]
+async fn reflected_ipv4_flush_at_size_boundary() {
+    use crate::bgp::route::{BgpRibType, route_update_ipv4};
+    let rid = "10.0.0.1".parse().unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let mut peer = crate::bgp::peer::Peer::new(
+        1,
+        65001,
+        rid,
+        65001,
+        "10.0.0.2".parse().unwrap(),
+        None,
+        tx,
+        crate::context::ProtoContext::default_table_no_rib(),
+    );
+    peer.peer_type = crate::bgp::peer::PeerType::IBGP;
+    let ctx = peer.sync_ctx(rid, false);
+    let mut covered = false;
+    for n in 1000..1016 {
+        let attr = attrs(Afi::Ip, n);
+        let mut rib = BgpRib::new(
+            2,
+            "10.0.0.3".parse().unwrap(),
+            BgpRibType::IBGP,
+            0,
+            0,
+            &attr,
+            None,
+            None,
+            false,
+        );
+        rib.from_client = true;
+        let (nlri, reflected) =
+            route_update_ipv4(&ctx, &"192.0.2.0/24".parse().unwrap(), &rib, false).unwrap();
+        assert!(reflected.originator_id.is_some() && reflected.cluster_list.is_some());
+        let packet = |a: &BgpAttr, limit| {
+            let mut p = UpdatePacket::with_max_packet_size(limit);
+            p.bgp_attr = Some(a.clone());
+            p.ipv4_update.push(nlri.clone());
+            p.pop_ipv4()
+        };
+        let before = packet(&attr, BGP_EXTENDED_PACKET_LEN).unwrap().len();
+        let after = packet(&reflected, BGP_EXTENDED_PACKET_LEN).unwrap().len();
+        if before > BGP_PACKET_LEN || after <= BGP_PACKET_LEN {
+            continue;
+        }
+        covered = true;
+        for limit in [BGP_PACKET_LEN, after - 1, after, after + 1] {
+            assert_eq!(packet(&reflected, limit).is_some(), limit >= after);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let counts = FlushJob {
+                buckets: vec![FlushBucket {
+                    attr: Arc::new(reflected.clone()),
+                    llgr_stale: false,
+                    entries: vec![(nlri.clone(), 2)],
+                }],
+                members: vec![FlushMember {
+                    ident: 1,
+                    tx: Some(tx),
+                    enhe_v6: None,
+                    llgr_ok: false,
+                }],
+                early: Default::default(),
+                as4: true,
+                max_packet_size: limit,
+                enhe: false,
+            }
+            .run();
+            assert_eq!(
+                (counts.messages_formatted, counts.messages_replicated),
+                (1, 1)
+            );
+            let buf = rx.try_recv().unwrap();
+            assert!(buf.len() <= limit && rx.try_recv().is_err());
+            let (rest, out) = UpdatePacket::parse_packet(&buf, true, None).unwrap();
+            assert!(rest.is_empty());
+            if limit >= after {
+                assert_eq!(out.ipv4_update, std::slice::from_ref(&nlri));
+            } else {
+                assert_eq!(out.ipv4_withdraw, std::slice::from_ref(&nlri));
+            }
+        }
+    }
+    assert!(covered);
+}
