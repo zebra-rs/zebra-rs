@@ -694,8 +694,9 @@ pub(crate) fn import_targets_v6(
 }
 
 /// Inter-AS Option AB: does the route's RT fall in the import set of any
-/// `inter-as-hybrid` VRF? Such a received route is propagated only by
-/// that VRF's re-export (an `Originated` row with next-hop-self), so the
+/// `inter-as-hybrid` VRF? Such a received route is propagated by that
+/// VRF's re-export (an `Originated` row with next-hop-self), and itself
+/// only reflected from iBGP to iBGP peers, so the
 /// receive path marks it [`super::route::BgpRib::vrf_transit_only`] and
 /// the advertise path suppresses the transparent relay — otherwise the
 /// same prefix would reach a peer under several RDs and thrash the

@@ -2206,11 +2206,11 @@ pub struct BgpRib {
     pub esi: Option<[u8; 10]>,
     /// Inter-AS Option AB: a received VPNv4/VPNv6 route whose RT is
     /// imported by a local `inter-as-hybrid` VRF. Such a route is
-    /// propagated only by that VRF's re-export (an `Originated` row with
-    /// the VRF's RD + next-hop-self), never transparently relayed — so it
-    /// must NOT be advertised to peers directly. Set once at receive
-    /// (`route_ipv4_update` / `route_ipv6_update`); `route_update_ipv4` /
-    /// `…ipv6` suppress the advertise. Default `false` (ordinary route).
+    /// propagated by that VRF's re-export (an `Originated` row with the
+    /// VRF's RD + next-hop-self), not transparently relayed. Only from an
+    /// iBGP peer to another is it reflected, and the re-export not sent
+    /// ([`Self::withheld_from`]). Set once at receive (`route_ipv4_update` /
+    /// `route_ipv6_update`). Default `false` (ordinary route).
     pub vrf_transit_only: bool,
     /// A per-VRF row imported from the VPN table (`handle_import_v4` /
     /// `…v6`). Such rows keep `typ: Originated` — the VRF FIB-install
@@ -2426,12 +2426,18 @@ impl BgpRib {
         self.typ == BgpRibType::IBGP || self.via_ibgp
     }
 
-    /// May the row not go to peers of `peer_type`, because an iBGP peer sent
-    /// the route an `inter-as-hybrid` VRF made it from? No exception for
-    /// route-reflector clients (RFC 4456): a client can be the other ASBR. A
-    /// VRF's import is for all its CEs.
+    /// May the row not go to peers of `peer_type`, because of the route that
+    /// an `inter-as-hybrid` VRF makes of a VPN route it imports? Each peer
+    /// gets one of the two. From iBGP to iBGP that is the received one, by
+    /// the rules for reflection (RFC 4456), whose ORIGINATOR_ID and
+    /// CLUSTER_LIST end a loop. All others get the VRF's. A VRF's import is
+    /// for all its CEs.
     fn withheld_from(&self, peer_type: PeerType) -> bool {
-        self.via_ibgp && !self.vrf_imported && peer_type == PeerType::IBGP
+        let to_ibgp = peer_type == PeerType::IBGP;
+        if self.vrf_transit_only {
+            return !(to_ibgp && self.typ == BgpRibType::IBGP);
+        }
+        self.via_ibgp && !self.vrf_imported && to_ibgp
     }
 }
 
@@ -3282,6 +3288,33 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
 
     pub fn candidates(&self, prefix: P) -> &[BgpRib] {
         self.0.get(&prefix).map(|c| c.as_slice()).unwrap_or(&[])
+    }
+
+    /// The path that plain neighbors of `peer_type` are sent for `prefix`
+    /// in the place of `best`, which may not go to them
+    /// ([`BgpRib::withheld_from`]): the best one that may. An
+    /// `inter-as-hybrid` VRF with the RD of the PE has its route beside the
+    /// one it made it from. `None`: `best` it is.
+    fn beside_withheld(&self, prefix: P, best: &BgpRib, peer_type: PeerType) -> Option<BgpRib> {
+        if !best.withheld_from(peer_type) {
+            return None;
+        }
+        let cands = self.candidates(prefix);
+        let (index, _) = Self::best_matching(cands, self.med_policy(), |rib| {
+            rib.nexthop_reachable && !rib.withheld_from(peer_type)
+        })?;
+        Some(cands[index].clone())
+    }
+
+    /// The selected paths, as plain neighbors of `peer_type` are sent them.
+    fn selected_for(&self, peer_type: PeerType) -> Vec<(P, BgpRib)> {
+        self.1
+            .iter()
+            .map(|(prefix, best)| {
+                let beside = self.beside_withheld(prefix, best, peer_type);
+                (prefix, beside.unwrap_or_else(|| best.clone()))
+            })
+            .collect()
     }
 
     /// Re-run best-path over every prefix after the multipath policy
@@ -7402,6 +7435,14 @@ trait BatchAfi {
     type Prefix: Copy;
     type Nlri: Clone;
     fn afi_safi(rd: Option<RouteDistinguisher>) -> (Afi, Safi);
+    /// [`LocalRibTable::beside_withheld`] in the table of `rd`.
+    fn beside_withheld(
+        bgp: &BgpTop,
+        rd: Option<RouteDistinguisher>,
+        prefix: Self::Prefix,
+        best: &BgpRib,
+        peer_type: PeerType,
+    ) -> Option<BgpRib>;
     fn compute_outcome(
         peer: &mut Peer,
         afi_safi: AfiSafi,
@@ -7553,6 +7594,16 @@ impl BatchAfi for V4Batch {
         } else {
             (Afi::Ip, Safi::Unicast)
         }
+    }
+    fn beside_withheld(
+        bgp: &BgpTop,
+        rd: Option<RouteDistinguisher>,
+        prefix: Ipv4Net,
+        best: &BgpRib,
+        peer_type: PeerType,
+    ) -> Option<BgpRib> {
+        let table = bgp.shard.v4vpn.get(&rd?)?;
+        table.beside_withheld(prefix, best, peer_type)
     }
     fn compute_outcome(
         peer: &mut Peer,
@@ -7851,6 +7902,16 @@ impl BatchAfi for V6Batch {
         } else {
             (Afi::Ip6, Safi::Unicast)
         }
+    }
+    fn beside_withheld(
+        bgp: &BgpTop,
+        rd: Option<RouteDistinguisher>,
+        prefix: Ipv6Net,
+        best: &BgpRib,
+        peer_type: PeerType,
+    ) -> Option<BgpRib> {
+        let table = bgp.shard.v6vpn.get(&rd?)?;
+        table.beside_withheld(prefix, best, peer_type)
     }
     fn compute_outcome(
         peer: &mut Peer,
@@ -8163,6 +8224,8 @@ fn route_advertise_batch<A: BatchAfi>(
     // fan-out used to take `.last()` — from when `selected` was a change
     // history — so with `maximum-paths > 1` it advertised an ECMP member.)
     let new_best = selected.first();
+    let beside = |peer_type| A::beside_withheld(bgp, rd, prefix, new_best?, peer_type);
+    let (ibgp, ebgp) = (beside(PeerType::IBGP), beside(PeerType::EBGP));
     let (afi, safi) = A::afi_safi(rd);
     let afi_safi = AfiSafi::new(afi, safi);
     let peer_idents: Vec<usize> = peers.established_plain_idents(afi, safi);
@@ -8172,6 +8235,12 @@ fn route_advertise_batch<A: BatchAfi>(
         let peer = peers.get_mut_by_idx(ident).expect("peer exists");
         let add_path = peer.opt.is_add_path_send(afi, safi);
         let group_id = peer.update_group_id.get(&afi_safi).cloned();
+        let beside = if peer.peer_type.is_ibgp() {
+            &ibgp
+        } else {
+            &ebgp
+        };
+        let new_best = beside.as_ref().or(new_best);
 
         let outcome = match new_best {
             None => AdvertiseOutcome::Withdraw,
@@ -9586,9 +9655,9 @@ fn route_soft_out_peer_table_v6vpn(
 ) {
     let (afi, safi) = (Afi::Ip6, Safi::MplsVpn);
     let afi_safi = AfiSafi::new(afi, safi);
-    let Some(add_path) = peers
+    let Some((add_path, peer_type)) = peers
         .get_by_idx(peer_idx)
-        .map(|peer| peer.opt.is_add_path_send(afi, safi))
+        .map(|peer| (peer.opt.is_add_path_send(afi, safi), peer.peer_type))
     else {
         return;
     };
@@ -9613,7 +9682,7 @@ fn route_soft_out_peer_table_v6vpn(
                     })
                     .collect()
             } else {
-                t.1.iter().map(|(p, r)| (p, r.clone())).collect()
+                t.selected_for(peer_type)
             }
         })
         .unwrap_or_default();
@@ -9920,9 +9989,9 @@ fn route_soft_out_peer_table(
         (Afi::Ip, Safi::Unicast)
     };
 
-    let Some(add_path) = peers
+    let Some((add_path, peer_type)) = peers
         .get_by_idx(peer_idx)
-        .map(|peer| peer.opt.is_add_path_send(afi, safi))
+        .map(|peer| (peer.opt.is_add_path_send(afi, safi), peer.peer_type))
     else {
         return;
     };
@@ -9941,7 +10010,17 @@ fn route_soft_out_peer_table(
             Some(rd) => bgp.shard.v4vpn.get(&rd),
             None => Some(&bgp.shard.v4),
         };
-        table.map_or_else(Vec::new, |t| soft_out_rows(t, add_path, within))
+        table.map_or_else(Vec::new, |t| {
+            let mut rows = soft_out_rows(t, add_path, within);
+            if !add_path {
+                for (prefix, rib) in &mut rows {
+                    if let Some(beside) = t.beside_withheld(*prefix, rib, peer_type) {
+                        *rib = beside;
+                    }
+                }
+            }
+            rows
+        })
     };
 
     // What the peer holds now: `(prefix, path-id)` rows for AddPath, the
@@ -18800,9 +18879,9 @@ pub fn route_update_ipv4(
     }
 
     // Inter-AS Option AB: a received VPNv4 route an `inter-as-hybrid` VRF
-    // imports is relayed only by that VRF's re-export (an Originated row,
-    // built separately), never transparently — suppress the direct relay.
-    if rib.vrf_transit_only || rib.withheld_from(ctx.peer_type) {
+    // imports is relayed by that VRF's re-export (an Originated row, built
+    // separately), not transparently, but for reflection between iBGP peers.
+    if rib.withheld_from(ctx.peer_type) {
         return None;
     }
 
@@ -19125,8 +19204,8 @@ pub fn route_update_ipv6(
         return None;
     }
     // Inter-AS Option AB: a VPNv6 route a hybrid VRF imports is relayed
-    // only via that VRF's re-export, never transparently (see the v4 path).
-    if rib.vrf_transit_only || rib.withheld_from(peer.peer_type) {
+    // via that VRF's re-export, but for reflection (see the v4 path).
+    if rib.withheld_from(peer.peer_type) {
         return None;
     }
     // RFC 1997 well-known communities: NO_ADVERTISE / NO_EXPORT. Unlike
@@ -21886,14 +21965,7 @@ fn vpnv4_dump(peer: &mut Peer, bgp: &mut BgpTop, missing_only: bool) {
         bgp.shard
             .v4vpn
             .iter()
-            .map(|(rd, table)| {
-                let routes: Vec<(Ipv4Net, BgpRib)> = table
-                    .1
-                    .iter()
-                    .map(|(prefix, rib)| (prefix, rib.clone()))
-                    .collect();
-                (*rd, routes)
-            })
+            .map(|(rd, table)| (*rd, table.selected_for(peer.peer_type)))
             .collect()
     };
 
@@ -21985,14 +22057,7 @@ fn vpnv6_dump(peer: &mut Peer, bgp: &mut BgpTop, missing_only: bool) {
         bgp.shard
             .v6vpn
             .iter()
-            .map(|(rd, table)| {
-                let routes: Vec<(Ipv6Net, BgpRib)> = table
-                    .1
-                    .iter()
-                    .map(|(prefix, rib)| (prefix, rib.clone()))
-                    .collect();
-                (*rd, routes)
-            })
+            .map(|(rd, table)| (*rd, table.selected_for(peer.peer_type)))
             .collect()
     };
 

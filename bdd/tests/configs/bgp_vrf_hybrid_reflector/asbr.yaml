@@ -1,0 +1,75 @@
+# asbr (AS 65000, the DUT): the ASBR to AS 65001 and the route reflector of
+# pe1 and pe2. Its VRF cust originates the routes it imports again
+# (`inter-as-hybrid`), under RD 65000:101.
+vrf:
+- name: cust
+  ipv4:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+  ipv6:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.25.1
+    timer:
+      adv-interval:
+        ibgp: 1
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.25.3
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+    - remote-address: 192.168.25.5
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+    - remote-address: 192.168.25.4
+      remote-as: 65001
+      enabled: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+    - remote-address: 2001:db8:25::3
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: vpnv6
+        enabled: true
+    - remote-address: 2001:db8:25::5
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: vpnv6
+        enabled: true
+    - remote-address: 2001:db8:25::4
+      remote-as: 65001
+      enabled: true
+      afi-safi:
+      - name: vpnv6
+        enabled: true
+    vrf:
+    - name: cust
+      rd: 65000:101
+      inter-as-hybrid: true

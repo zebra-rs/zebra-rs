@@ -1,5 +1,6 @@
 //! A VPN route that an `inter-as-hybrid` VRF made from one an iBGP peer sent
 //! goes to eBGP peers, and not to iBGP peers, nor to route-reflector clients.
+//! Those get the route itself, by reflection (`vpn_import_next_hop.rs`).
 use super::addpath_nht_review_tests::{Rx, add_peer, fresh_bgp};
 use super::*;
 use crate::bgp::route::BgpRib;
