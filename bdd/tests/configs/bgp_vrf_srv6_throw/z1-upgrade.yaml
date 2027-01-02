@@ -1,0 +1,62 @@
+# z1-nobgp.yaml with a static route of the VRF, of metric 1.
+vrf:
+- name: vrf-cust
+  ipv4:
+    route-target:
+      import:
+      - 65001:100
+      export:
+      - 65001:100
+  ipv6:
+    route-target:
+      import:
+      - 65001:100
+      export:
+      - 65001:100
+interface:
+- if-name: lo
+  ipv6:
+    address: 2001:db8::1/128
+- if-name: z1-z2
+  ipv6:
+    address: 2001:db8:0:12::1/64
+- if-name: ce1
+  vrf: vrf-cust
+  ipv4:
+    address: 10.1.1.1/24
+  ipv6:
+    address: 2001:db8:a::1/64
+- if-name: g1
+  ipv6:
+    address: 2001:db8:99::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:1::/48
+    behavior: usid
+router:
+  static:
+    vrf:
+    - name: vrf-cust
+      ipv6:
+        route:
+        - prefix: 2001:db8:66::/64
+          nexthop:
+          - address: 2001:db8:a::3
+            metric: 1
+  isis:
+    net: 49.0000.0000.0000.0001.00
+    hostname: z1
+    is-type: level-2-only
+    segment-routing:
+      srv6:
+        locator: LOC1
+    interface:
+    - if-name: lo
+      ipv6:
+        enabled: true
+    - if-name: z1-z2
+      network-type: point-to-point
+      metric: 1
+      ipv6:
+        enabled: true

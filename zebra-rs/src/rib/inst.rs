@@ -716,6 +716,10 @@ pub enum Message {
         tx: oneshot::Sender<()>,
     },
     Resolve,
+
+    /// Try the throw routes the kernel refused again
+    /// (`FibHandle::sid_throws_retry`).
+    SidThrowsRetry,
     /// A retired SRGB's hold ran out: reserve the SR blocks again
     /// without it.
     ReserveSrBlocks,
@@ -1638,6 +1642,9 @@ pub struct Rib {
     /// schedule_rib_sync(), cleared by the Message::Resolve handler.
     pub rib_sync_timer: Option<Timer>,
 
+    /// Runs while the kernel refuses a throw route.
+    sid_throws_timer: Option<Timer>,
+
     /// The SRGBs `reserve_sr_blocks` reserved last, to tell which one a
     /// block change drops.
     pub reserved_srgbs: Vec<LabelBlock>,
@@ -1830,6 +1837,7 @@ impl Rib {
             hostname_unsynced: true,
             hostname_announced: None,
             rib_sync_timer: None,
+            sid_throws_timer: None,
             reserved_srgbs: Vec::new(),
             retired_srgbs: Vec::new(),
             retired_srgb_timer: None,
@@ -1863,6 +1871,22 @@ impl Rib {
             let tx = tx.clone();
             async move {
                 let _ = tx.send(Message::Resolve);
+            }
+        }));
+    }
+
+    /// Have the throw routes the kernel refused tried again in a while: the
+    /// route that needs one may not be installed again by itself.
+    fn schedule_sid_throws_retry(&mut self) {
+        const INTERVAL_SEC: u64 = 5;
+        if self.sid_throws_timer.is_some() || !self.fib_handle.sid_throws_refused() {
+            return;
+        }
+        let tx = self.tx.clone();
+        self.sid_throws_timer = Some(Timer::once(INTERVAL_SEC, move || {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(Message::SidThrowsRetry);
             }
         }));
     }
@@ -4429,6 +4453,11 @@ impl Rib {
                     };
                     made
                 };
+                // Mirror the table -> ifindex mapping into the FIB layer,
+                // which needs the ifindex to tee this VRF's routes to FPM,
+                // and to tell the VRF's interfaces from others: before the
+                // unreachable default.
+                self.fib_handle.register_vrf_ifindex(table_id, ifindex);
                 // The VRF's IPv4 and IPv6 tables end in an unreachable
                 // default, so that a destination they have no route for is
                 // not looked up in the main table next. A VRF whose device
@@ -4441,9 +4470,6 @@ impl Rib {
                         .vrf_unreachable_default_set(&name, table_id, true)
                         .await;
                 }
-                // Mirror the table -> ifindex mapping into the FIB layer,
-                // which needs the ifindex to tee this VRF's routes to FPM.
-                self.fib_handle.register_vrf_ifindex(table_id, ifindex);
                 self.vrfs.insert(
                     name.clone(),
                     Vrf {
@@ -5016,6 +5042,11 @@ impl Rib {
                 // device without a notification; carrier loss flushed the
                 // RMAC neighbors.
                 self.fib_handle.evpn_link_up(ifindex).await;
+                // And dropped the routes the VRFs' IPv6 tables end in, on
+                // the loopback.
+                if self.links.get(&ifindex).is_some_and(Link::is_loopback) {
+                    self.fib_handle.vrf_unreachable_defaults_restore().await;
+                }
             }
             Message::LinkDown { ifindex } => {
                 // println!("LinkDown {}", ifindex);
@@ -5024,6 +5055,10 @@ impl Rib {
             Message::ReserveSrBlocks => {
                 self.retired_srgb_timer = None;
                 self.reserve_sr_blocks();
+            }
+            Message::SidThrowsRetry => {
+                self.sid_throws_timer = None;
+                self.fib_handle.sid_throws_retry().await;
             }
             Message::Resolve => {
                 // Drop the timer so the next FIB modification can arm a fresh
@@ -7073,6 +7108,8 @@ impl Rib {
         if let Err(err) = fib_resync(self).await {
             tracing::warn!("netlink overrun resync failed: {err}");
         }
+        // The loopback may have gone down and come up unseen.
+        self.fib_handle.vrf_unreachable_defaults_restore().await;
     }
 
     pub async fn event_loop(&mut self) {
@@ -7147,6 +7184,7 @@ impl Rib {
                     self.process_show_msg(msg).await;
                 }
             }
+            self.schedule_sid_throws_retry();
         }
     }
 }

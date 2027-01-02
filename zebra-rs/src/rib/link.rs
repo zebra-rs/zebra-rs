@@ -1099,6 +1099,7 @@ impl Rib {
         let prev_flags = self.links.get(&ifindex).map(|l| l.flags);
         let prev_master: Option<u32> = self.links.get(&ifindex).and_then(|l| l.master);
         let now_master: Option<u32> = fib_link.master;
+        self.fib_handle.register_link_master(ifindex, now_master);
 
         if let Some(link) = self.links.get_mut(&fib_link.index) {
             // When link already exists, we are going to check interface up &
@@ -1586,6 +1587,7 @@ impl Rib {
         self.api_link_del(oslink.index);
         let master = self.links.get(&oslink.index).and_then(|l| l.master);
         let removed = self.links.remove(&oslink.index);
+        self.fib_handle.register_link_master(oslink.index, None);
         self.ipv4_link_deleted(oslink.index).await;
         // `segment-routing sid-interface` went away: the kernel dropped
         // the SID routes that were on it, and they go to sr0.

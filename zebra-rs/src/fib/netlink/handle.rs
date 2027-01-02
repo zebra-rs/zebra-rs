@@ -33,7 +33,9 @@ use rtnetlink::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::sid_throw::{SidThrows, first_sids, is_sid_throw, sid_throw};
+use crate::rib::inst::RT_TABLE_MAIN;
+
+use super::sid_throw::{SidThrows, Throw, User, is_sid_throw, leftover, sid_throw, sids_in_main};
 use crate::fib::cradle::CradleFib;
 use crate::fib::fpm::{FpmFib, RouteOp, encode_route};
 use crate::fib::{FibAddr, FibLink, FibMdbEntry, FibMessage, FibNeighbor, FibNexthop, FibRoute};
@@ -714,6 +716,8 @@ pub struct FibHandle {
     /// both numbers on its `Vrf` rows; this mirrors just the mapping the
     /// FIB layer needs, the same way `vni_ifindex_map` does for VXLAN.
     pub vrf_ifindex_map: BTreeMap<u32, u32>,
+    /// The device each link is a port of (`IFLA_MASTER`).
+    link_masters: BTreeMap<u32, u32>,
     /// Optional tee of route installs into the cradle eBPF data plane. Driven by
     /// the `system cradle grpc-endpoint <endpoint>` config leaf (`set_cradle`, dispatched
     /// from `Rib::cradle_grpc_config_exec`), with `CRADLE_GRPC` as an env
@@ -1047,6 +1051,7 @@ impl FibHandle {
             vni_bridge_map: BTreeMap::new(),
             vni_metadata_map: BTreeMap::new(),
             vrf_ifindex_map: BTreeMap::new(),
+            link_masters: BTreeMap::new(),
             cradle: {
                 // No supervisor comes with `CRADLE_GRPC`: this tee sends
                 // from the start.
@@ -2132,6 +2137,24 @@ impl FibHandle {
     /// the kernel refuses a delete that names a gateway or interface for
     /// such a route; the object's id is the earlier run's, not ours.
     pub async fn route_del_leftover(&self, prefix: IpNet, entry: &RibEntry, table_id: u32) {
+        self.route_del_leftover_of(prefix, entry, table_id, route_protocol(entry.rtype))
+            .await;
+    }
+
+    /// [`Self::route_del_leftover`] for a static route of a zebra-rs that
+    /// still installed them as `RTPROT_STATIC`.
+    pub async fn route_del_legacy_static(&self, prefix: IpNet, entry: &RibEntry, table_id: u32) {
+        self.route_del_leftover_of(prefix, entry, table_id, RouteProtocol::Static)
+            .await;
+    }
+
+    async fn route_del_leftover_of(
+        &self,
+        prefix: IpNet,
+        entry: &RibEntry,
+        table_id: u32,
+        protocol: RouteProtocol,
+    ) {
         let mut msg = RouteMessage::default();
         let dst = match prefix {
             IpNet::V4(prefix) => {
@@ -2145,7 +2168,7 @@ impl FibHandle {
         };
         msg.header.destination_prefix_length = prefix.prefix_len();
         set_route_table(&mut msg, table_id);
-        msg.header.protocol = route_protocol(entry.rtype);
+        msg.header.protocol = protocol;
         msg.header.scope = RouteScope::Universe;
         // IPv4 matches the route type on delete: a leftover discard route
         // is only removed by a delete of its own kind.
@@ -3370,6 +3393,7 @@ impl FibHandle {
         // its flavor still serves every segment list that only passes
         // through it, and a SID that is missing serves none.
         let replaced = self.leftover_key(&msg);
+        self.local_sid_hold(sid.prefix(), &sid.segs).await;
         let ladder = super::srv6::kernel_flavor_ladder(sid.flavors);
         for (step, &flavors) in ladder.iter().enumerate() {
             let Some((encap, encap_type)) = super::srv6::build_seg6local_attrs(
@@ -3419,6 +3443,7 @@ impl FibHandle {
             let Some(e) = error else {
                 self.note_flavor_left_out(sid, flavors);
                 self.note_installed(replaced);
+                self.local_sid_settle(sid.prefix(), &sid.segs).await;
                 return;
             };
             let refused_flavor = e.to_io().raw_os_error() == Some(libc::EOPNOTSUPP);
@@ -3495,6 +3520,7 @@ impl FibHandle {
         }
 
         let replaced = self.leftover_key(&msg);
+        self.local_sid_hold(*sid_prefix, &[mirror_sid]).await;
         let mut req = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(msg));
         req.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
         let mut ok = true;
@@ -3514,6 +3540,7 @@ impl FibHandle {
         }
         if ok {
             self.note_installed(replaced);
+            self.local_sid_settle(*sid_prefix, &[mirror_sid]).await;
         }
     }
 
@@ -3570,6 +3597,7 @@ impl FibHandle {
                 );
             }
         }
+        self.local_sid_settle(sid.prefix(), &[]).await;
     }
 
     /// Install a mirror-context route (draft-ietf-rtgwg-srv6-egress-
@@ -4332,12 +4360,18 @@ impl FibHandle {
     /// else would, as none of them goes through an interface of the VRF.
     pub async fn vrf_unreachable_default_set(&self, name: &str, table_id: u32, add: bool) {
         if add {
-            self.sid_throws.lock().unwrap().open(table_id);
+            // The throw routes first: the SRv6 routes an earlier run left
+            // forward until the table has its end.
+            let throws = self
+                .sid_throws
+                .lock()
+                .unwrap()
+                .open(table_id, |ifindex| self.link_in_vrf(ifindex, table_id));
+            self.sid_throws_add(throws).await;
         } else {
             let left = self.sid_throws.lock().unwrap().close(table_id);
-            for sid in left {
-                self.sid_throw_set(table_id, sid, false).await;
-            }
+            self.sid_throws_del(left.into_iter().map(|sid| (table_id, sid)).collect())
+                .await;
             self.remove_srv6_leftovers(Some(table_id)).await;
         }
         for v6 in [false, true] {
@@ -4348,6 +4382,25 @@ impl FibHandle {
                     if v6 { "IPv6" } else { "IPv4" },
                     if add { "installed" } else { "removed" },
                 );
+            }
+        }
+    }
+
+    /// Put the throw routes and the unreachable default of every VRF's
+    /// IPv6 table back. The kernel has those on the loopback, whatever
+    /// device they are given, and drops them when it goes down. IPv4 has
+    /// them on no device, and keeps them.
+    pub async fn vrf_unreachable_defaults_restore(&self) {
+        let (tables, throws) = {
+            let mut sid_throws = self.sid_throws.lock().unwrap();
+            sid_throws.lost();
+            (sid_throws.open_tables(), sid_throws.missing(None))
+        };
+        self.sid_throws_add(throws).await;
+        for table_id in tables {
+            let msg = vrf_unreachable_default(table_id, true, true);
+            if let Err(e) = self.route_set(msg, true).await {
+                tracing::warn!("IPv6 unreachable default (table {table_id}) not installed: {e}");
             }
         }
     }
@@ -4381,23 +4434,50 @@ impl FibHandle {
         result
     }
 
-    /// Install the throw route of `sid` in `table_id`, or remove it.
-    async fn sid_throw_set(&self, table_id: u32, sid: Ipv6Addr, add: bool) -> bool {
-        let msg = sid_throw(table_id, sid);
-        let replaced = if add { self.leftover_key(&msg) } else { None };
-        match self.route_set(msg, add).await {
-            Ok(()) => {
-                self.note_installed(replaced);
-                true
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "throw route to SID {sid} (table {table_id}) not {}: {e}",
-                    if add { "installed" } else { "removed" },
-                );
-                false
+    /// Install the throw routes, and remember those the kernel takes.
+    /// Returns the ones it refuses: [`Self::sid_throws_retry`] tries them
+    /// again.
+    async fn sid_throws_add(&self, throws: Vec<Throw>) -> Vec<Throw> {
+        let mut refused = Vec::new();
+        for (table_id, sid) in throws {
+            let msg = sid_throw(table_id, sid);
+            let replaced = self.leftover_key(&msg);
+            match self.route_set(msg, true).await {
+                Ok(()) => {
+                    self.note_installed(replaced);
+                    self.sid_throws.lock().unwrap().installed((table_id, sid));
+                }
+                Err(e) => {
+                    if self.sid_throws.lock().unwrap().refused((table_id, sid)) {
+                        tracing::warn!(
+                            "throw route to SID {sid} (table {table_id}) not installed, \
+                             trying again: {e}"
+                        );
+                    }
+                    refused.push((table_id, sid));
+                }
             }
         }
+        refused
+    }
+
+    async fn sid_throws_del(&self, throws: Vec<Throw>) {
+        for (table_id, sid) in throws {
+            if let Err(e) = self.route_set(sid_throw(table_id, sid), false).await {
+                tracing::warn!("throw route to SID {sid} (table {table_id}) not removed: {e}");
+            }
+        }
+    }
+
+    /// Whether the kernel refused a throw route.
+    pub fn sid_throws_refused(&self) -> bool {
+        self.sid_throws.lock().unwrap().has_refused()
+    }
+
+    /// Try the throw routes the kernel refused again.
+    pub async fn sid_throws_retry(&self) {
+        let throws = self.sid_throws.lock().unwrap().retry();
+        self.sid_throws_add(throws).await;
     }
 
     /// The route to `prefix` through `nexthop` is about to be installed
@@ -4407,21 +4487,16 @@ impl FibHandle {
     /// routes. False when the route would forward nothing because the
     /// kernel refused one of its own.
     async fn sid_throws_hold(&self, table_id: u32, prefix: IpNet, nexthop: &Nexthop) -> bool {
-        let sids = first_sids(nexthop);
+        let sids = self.sids_in_main(table_id, nexthop);
         let missing = self
             .sid_throws
             .lock()
             .unwrap()
-            .hold(table_id, prefix, &sids);
-        let mut ok = true;
-        for (table, sid) in missing {
-            if self.sid_throw_set(table, sid, true).await {
-                self.sid_throws.lock().unwrap().installed((table, sid));
-            } else if table == table_id && sids.contains(&sid) {
-                ok = false;
-            }
-        }
-        ok
+            .hold(table_id, User::Route(prefix), &sids);
+        let refused = self.sid_throws_add(missing).await;
+        !refused
+            .iter()
+            .any(|(table, sid)| *table == table_id && sids.contains(sid))
     }
 
     /// The route to `prefix` in `table_id` goes through `nexthop` now, or
@@ -4429,15 +4504,43 @@ impl FibHandle {
     /// any more. To be called when the routes it replaced
     /// have left the kernel.
     pub async fn sid_throws_settle(&self, table_id: u32, prefix: IpNet, nexthop: Option<&Nexthop>) {
-        let sids = nexthop.map(first_sids).unwrap_or_default();
+        let sids = nexthop
+            .map(|nexthop| self.sids_in_main(table_id, nexthop))
+            .unwrap_or_default();
         let unused = self
             .sid_throws
             .lock()
             .unwrap()
-            .settle(table_id, prefix, &sids);
-        for (table, sid) in unused {
-            self.sid_throw_set(table, sid, false).await;
-        }
+            .settle(table_id, User::Route(prefix), &sids);
+        self.sid_throws_del(unused).await;
+    }
+
+    fn sids_in_main(&self, table_id: u32, nexthop: &Nexthop) -> BTreeSet<Ipv6Addr> {
+        sids_in_main(nexthop, table_id, |ifindex| {
+            self.link_in_vrf(ifindex, table_id)
+        })
+    }
+
+    /// The SID of this node at `prefix` is about to send to `segs`.
+    async fn local_sid_hold(&self, prefix: Ipv6Net, segs: &[Ipv6Addr]) {
+        let segs = segs.iter().copied().collect();
+        let missing = self
+            .sid_throws
+            .lock()
+            .unwrap()
+            .hold(RT_TABLE_MAIN, User::Sid(prefix), &segs);
+        self.sid_throws_add(missing).await;
+    }
+
+    /// The SID of this node at `prefix` sends to `segs` now, or to none.
+    async fn local_sid_settle(&self, prefix: Ipv6Net, segs: &[Ipv6Addr]) {
+        let segs = segs.iter().copied().collect();
+        let unused =
+            self.sid_throws
+                .lock()
+                .unwrap()
+                .settle(RT_TABLE_MAIN, User::Sid(prefix), &segs);
+        self.sid_throws_del(unused).await;
     }
 
     /// Set or clear the IFLA_MASTER (renamed to `Controller` in
@@ -4952,6 +5055,21 @@ impl FibHandle {
         self.vrf_ifindex_map.remove(&table_id);
     }
 
+    /// The device `ifindex` is a port of; `None` when it is of none, or is
+    /// gone.
+    pub fn register_link_master(&mut self, ifindex: u32, master: Option<u32>) {
+        match master {
+            Some(master) => self.link_masters.insert(ifindex, master),
+            None => self.link_masters.remove(&ifindex),
+        };
+    }
+
+    /// Whether `ifindex` is an interface of the VRF `table_id` is of.
+    fn link_in_vrf(&self, ifindex: u32, table_id: u32) -> bool {
+        let vrf = self.vrf_ifindex_map.get(&table_id);
+        vrf.is_some() && self.link_masters.get(&ifindex) == vrf
+    }
+
     pub fn register_vxlan_ifindex(&mut self, vni: u32, ifindex: u32) {
         crate::rib_trace!(
             FibVxlan,
@@ -5207,12 +5325,18 @@ impl FibHandle {
         if let Some((key, protocol)) = srv6_route_key(msg) {
             self.srv6_leftovers.lock().unwrap().insert(key, protocol);
         }
+        if let Some(route) = leftover(msg) {
+            self.sid_throws.lock().unwrap().leftover(route);
+        }
     }
 
     /// Remove the SRv6 routes an earlier run left that this run has not
     /// reinstalled by now. Returns how many were removed.
     pub async fn sweep_srv6_leftovers(&self) -> usize {
-        self.remove_srv6_leftovers(None).await
+        let removed = self.remove_srv6_leftovers(None).await;
+        let unused = self.sid_throws.lock().unwrap().leftovers_swept();
+        self.sid_throws_del(unused).await;
+        removed
     }
 
     /// [`Self::sweep_srv6_leftovers`] for one table, which goes before the
@@ -6544,7 +6668,7 @@ fn srv6_route_key(msg: &RouteMessage) -> Option<((u32, IpNet, u32), RouteProtoco
 /// zebra-rs's protocol numbers, and whether it is SRv6. The priority is the
 /// one the kernel reports: an IPv6 route installed without one reads as
 /// 1024.
-fn route_key(msg: &RouteMessage) -> Option<((u32, IpNet, u32), RouteProtocol, bool)> {
+pub(super) fn route_key(msg: &RouteMessage) -> Option<((u32, IpNet, u32), RouteProtocol, bool)> {
     let protocol = msg.header.protocol;
     if !matches!(
         protocol,

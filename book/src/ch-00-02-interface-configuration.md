@@ -195,10 +195,24 @@ which tells the kernel to go on to the global table for that one
 address. The route is added before the first route that needs it and
 removed after the last. It is the kernel's only as well.
 
-The way to a SID can encapsulate once more, as a TI-LFA repair or a
-Mirror SID does, and the lookup by that SID starts in the VRF's table
-again. A VRF with SRv6 routes therefore has a throw route for each SID
-the SRv6 routes of the global table send to as well.
+The way to a SID can lead to another SID, and the lookup by that one
+starts in the VRF's table again. A VRF with SRv6 routes therefore has a
+throw route as well for
+
+- each SID the SRv6 routes of the global table send to, such as a TI-LFA
+  repair or a Mirror SID;
+- each segment behind a Binding SID of this router;
+- every segment of a list, not only the first: a SID of this router in
+  the list goes on to the next segment.
+
+A SID that is reached through the VRF itself, such as one of a customer's
+router, has no throw route. If an imported route needs one for the same
+SID, the SID is reached through the global table.
+
+Two kinds of segment list do not forward the packets of a VRF: one that
+goes through an End.X SID of this router, or that packs a uSID of this
+router together with others. Leave this router's own SIDs out of these
+lists.
 
 Metric 1 in a VRF's IPv6 table is kept for these routes, and the metric
 of the unreachable default, 4278198272, for that route. A route of the

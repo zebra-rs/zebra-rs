@@ -99,11 +99,29 @@ impl Rib {
     /// that earlier static: drop its kernel entry, so the static's install
     /// takes it over in place (`NLM_F_REPLACE`) as `RTPROT_ZEBRA`. Only
     /// until the leftover sweep; after that such a route is an operator's.
-    pub(super) fn adopt_legacy_static(&mut self, table_id: u32, prefix: IpNet, entry: &RibEntry) {
+    ///
+    /// Returns what the install does not replace, for
+    /// [`Self::legacy_statics_del`]: in the table of a VRF the earlier run
+    /// put the static at its metric, and this one may not
+    /// ([`kernel_priorities`]).
+    #[must_use]
+    pub(super) fn adopt_legacy_static(
+        &mut self,
+        table_id: u32,
+        prefix: IpNet,
+        entry: &RibEntry,
+    ) -> Vec<RibEntry> {
+        let mut moved = Vec::new();
         if entry.rtype != RibType::Static || self.legacy_statics.is_empty() {
-            return;
+            return moved;
         }
-        for priority in kernel_priorities(entry, matches!(prefix, IpNet::V6(_)), table_id) {
+        let v6 = matches!(prefix, IpNet::V6(_));
+        let replaced = kernel_priorities(entry, v6, table_id);
+        let mut earlier = entry.clone();
+        earlier.stale = true;
+        let mut priorities = kernel_priorities(&earlier, v6, table_id);
+        priorities.extend(&replaced);
+        for priority in priorities {
             if !self.legacy_statics.remove(&(table_id, prefix, priority)) {
                 continue;
             }
@@ -120,8 +138,26 @@ impl Rib {
                     .and_then(|t| t.table_v6.get_mut(&p)),
             };
             if let Some(entries) = entries {
-                entries.retain(|e| !(e.rtype == RibType::Kernel && e.metric == priority));
+                let legacy =
+                    entries.extract_if(.., |e| e.rtype == RibType::Kernel && e.metric == priority);
+                if replaced.contains(&priority) {
+                    legacy.for_each(drop);
+                } else {
+                    moved.extend(legacy);
+                }
             }
+        }
+        moved
+    }
+
+    /// Delete an earlier run's statics the install of the static did not
+    /// replace ([`Self::adopt_legacy_static`]).
+    async fn legacy_statics_del(&self, table_id: u32, prefix: IpNet, moved: Vec<RibEntry>) {
+        for mut legacy in moved {
+            legacy.stale = true;
+            self.fib_handle
+                .route_del_legacy_static(prefix, &legacy, table_id)
+                .await;
         }
     }
 
@@ -877,7 +913,7 @@ impl Rib {
             .get(&table_id)
             .and_then(|t| selected_v4(&t.table, prefix))
             .cloned();
-        self.adopt_legacy_static(table_id, (*prefix).into(), &entry);
+        let moved = self.adopt_legacy_static(table_id, (*prefix).into(), &entry);
         self.adopt_learned(table_id, (*prefix).into(), &entry);
         self.record_route(table_id, (*prefix).into(), &entry);
         let replace = {
@@ -901,6 +937,8 @@ impl Rib {
             }
         };
         self.vrf_rib_selection(table_id, prefix, replace).await;
+        self.legacy_statics_del(table_id, (*prefix).into(), moved)
+            .await;
         let after = self
             .vrf_tables
             .get(&table_id)
@@ -969,7 +1007,7 @@ impl Rib {
             .get(&table_id)
             .and_then(|t| selected_v6(&t.table_v6, prefix))
             .cloned();
-        self.adopt_legacy_static(table_id, (*prefix).into(), &entry);
+        let moved = self.adopt_legacy_static(table_id, (*prefix).into(), &entry);
         self.adopt_learned(table_id, (*prefix).into(), &entry);
         self.record_route(table_id, (*prefix).into(), &entry);
         let replace = {
@@ -993,6 +1031,8 @@ impl Rib {
             }
         };
         self.vrf_rib_selection_v6(table_id, prefix, replace).await;
+        self.legacy_statics_del(table_id, (*prefix).into(), moved)
+            .await;
         let after = self
             .vrf_tables
             .get(&table_id)
@@ -1114,7 +1154,7 @@ impl Rib {
 
     pub async fn ipv4_route_add(&mut self, prefix: &Ipv4Net, mut entry: RibEntry, table_id: u32) {
         let before = selected_v4(&self.table, prefix).cloned();
-        self.adopt_legacy_static(table_id, (*prefix).into(), &entry);
+        let _ = self.adopt_legacy_static(table_id, (*prefix).into(), &entry);
         self.adopt_learned(table_id, (*prefix).into(), &entry);
         self.record_route(table_id, (*prefix).into(), &entry);
         if entry.is_protocol() {
@@ -1386,7 +1426,7 @@ impl Rib {
         }
 
         let before = selected_v6(&self.table_v6, prefix).cloned();
-        self.adopt_legacy_static(table_id, (*prefix).into(), &entry);
+        let _ = self.adopt_legacy_static(table_id, (*prefix).into(), &entry);
         self.adopt_learned(table_id, (*prefix).into(), &entry);
         self.record_route(table_id, (*prefix).into(), &entry);
         if entry.is_protocol() {

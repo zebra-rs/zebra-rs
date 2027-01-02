@@ -144,7 +144,7 @@ This phase does not depend on 4B.
 Every VRF table zebra-rs manages ends in an unreachable default, for IPv4
 and IPv6 (`vrf_unreachable_default`).
 
-- [x] Add the IPv6 guard and leave SRv6 working. The outer lookup of an encapsulated packet starts in the VRF table and has to reach the main table: each first SID of the table's SRv6 routes gets a `throw` route there (`fib/netlink/sid_throw.rs`), and so does each one the main table's SRv6 routes send to (TI-LFA repairs, Mirror SIDs), because every further encapsulation is looked up from the VRF table again. Copied SID routes do not follow the underlay, and a rule by source address can be spoofed: see the [comparison](../../tests/local-vrf-import/ipv6-guard.sh).
+- [x] Add the IPv6 guard and leave SRv6 working. The outer lookup of an encapsulated packet starts in the VRF table and has to reach the main table: each SID of the table's SRv6 routes gets a `throw` route there (`fib/netlink/sid_throw.rs`), unless the VRF has the way to it itself. So does each one the main table's SRv6 routes (TI-LFA repairs, Mirror SIDs) and this router's Binding SIDs send to, because every further encapsulation is looked up from the VRF table again. Copied SID routes do not follow the underlay, and a rule by source address can be spoofed: see the [comparison](../../tests/local-vrf-import/ipv6-guard.sh).
 - [x] Keep the guard across source withdrawal and deletion of the source VRF device. It belongs to the destination table and goes with that VRF only.
 - [x] Decide what to do for VRF devices owned by another program (`--feature sonic`), which get no guard: imports stay pending there.
 - [ ] Enforce that decision when imports are activated (4F).
