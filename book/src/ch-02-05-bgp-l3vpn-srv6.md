@@ -103,7 +103,7 @@ needs; the SRv6 forwarding token is shared.
 | `router bgp segment-routing srv6 transposition <true\|false>` | Send the SID's Function in the VPN label (default `true`, see [SID transposition](#sid-transposition)) |
 | `router bgp vrf <name> encapsulation srv6` | Use the SRv6 data plane for this VRF (default `mpls`) |
 | `router bgp vrf <name> segment-routing srv6 function <1-57343>` | The function of this VRF's End.DT46 SID (default: allocated, see [A fixed SID](#a-fixed-sid)) |
-| `router bgp vrf <name> rd <RD>` | Route Distinguisher for this VRF's VPN NLRI |
+| `router bgp vrf <name> rd <RD>` | Route Distinguisher for this VRF's VPN NLRI. Two VRFs of a router cannot have the same one |
 | `vrf <name> {ipv4,ipv6} route-target import/export <RT>` | Which VPN routes land in / leave the VRF |
 
 The RD and route-target machinery are unchanged from the MPLS chapter —

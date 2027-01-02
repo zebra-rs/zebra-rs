@@ -1073,7 +1073,9 @@ module zebra-bgp-vrf {
         type route-distinguisher;
         description
           "Route Distinguisher prepended to VPNv4 / VPNv6 NLRIs
-           originating from this VRF. See RFC 4364 §4.2.";
+           originating from this VRF. See RFC 4364 §4.2. Each VRF of a
+           router needs its own: a commit that gives one RD to two VRFs
+           is refused.";
       }
       leaf router-id {
         ext:help "Per-VRF BGP router-id (overrides global)";
