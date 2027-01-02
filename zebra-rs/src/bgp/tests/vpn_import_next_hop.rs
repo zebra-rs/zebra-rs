@@ -787,12 +787,6 @@ async fn sibling_and_remote_sharing_an_rd_keep_independent_forwarding() {
 #[tokio::test]
 #[ignore = "changes process-wide MED policy, run alone"]
 async fn med_change_reselects_only_changed_received_vpn_paths() {
-    struct Restore(MedPolicy);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            self.0.install();
-        }
-    }
     let _restore = Restore(MedPolicy::current());
     MedPolicy::default().install();
     let mut lab = Lab::new();
@@ -1233,6 +1227,15 @@ fn two_pes_under_the_hybrid_vrfs_own(
     (lab, others)
 }
 
+/// Sets the process-wide MED policy back in the end.
+struct Restore(MedPolicy);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        self.0.install();
+    }
+}
+
 const ALWAYS_COMPARE: MedPolicy = MedPolicy {
     always_compare: true,
     missing_as_worst: false,
@@ -1275,12 +1278,6 @@ async fn a_med_policy_moves_the_path_beside_the_hybrid_vrfs_own() {
 #[tokio::test]
 #[ignore = "changes process-wide MED policy, run alone"]
 async fn med_change_sends_ibgp_peers_the_path_beside_the_hybrid_vrfs_own() {
-    struct Restore(MedPolicy);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            self.0.install();
-        }
-    }
     let _restore = Restore(MedPolicy::current());
     for (policy, path_b, meds) in [
         (ALWAYS_COMPARE, "65003", [Some(80), Some(70)]),
@@ -1312,6 +1309,41 @@ async fn med_change_sends_ibgp_peers_the_path_beside_the_hybrid_vrfs_own() {
                 let queued = [!peer.cache_vpnv4.is_empty(), !peer.cache_vpnv6.is_empty()];
                 assert_eq!(queued, [sent; 2], "{policy:?}");
             }
+        }
+    }
+}
+
+/// The swap entry follows the PE whose path a new MED policy prefers, where
+/// that is the selected path, and where the route of the VRF is.
+#[tokio::test]
+#[ignore = "changes process-wide MED policy, run alone"]
+async fn med_change_moves_the_swap_entry_of_a_received_path() {
+    let _restore = Restore(MedPolicy::current());
+    for (policy, path_b, meds) in [
+        (ALWAYS_COMPARE, "65003", [Some(80), Some(70)]),
+        (MISSING_AS_WORST, "65002", [None, Some(70)]),
+    ] {
+        for own in [false, true] {
+            MedPolicy::default().install();
+            let mut lab = transit_lab();
+            lab.b.path = path_b;
+            lab.bgp.reconcile_transit_labels(false);
+            lab.announce_med(a, "65000:1", meds[0]);
+            lab.announce_med(b, "65000:1", meds[1]);
+            lab.up(a);
+            lab.up(b);
+            if own {
+                lab.export("red", Some(attr("65009", "65000:1")));
+            }
+            let mut swaps = Swaps::default();
+            let what = format!("{policy:?}, own: {own}");
+            swaps.lead_to(&mut lab, Some(a), &format!("before {what}"));
+            policy.install();
+            lab.bgp.bestpath_recompute_all();
+            swaps.lead_to(&mut lab, Some(b), &format!("with {what}"));
+            MedPolicy::default().install();
+            lab.bgp.bestpath_recompute_all();
+            swaps.lead_to(&mut lab, Some(a), &format!("after {what}"));
         }
     }
 }

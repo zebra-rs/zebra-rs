@@ -7926,6 +7926,15 @@ impl Bgp {
                         super::vrf::follow::changed_alternate(t, *p, previous, med)
                     {
                         self.vrfs_follow_v4(*rd, *p, std::slice::from_ref(winner), &[], None);
+                        // The swap entry of our transit label follows that path
+                        // too. The label stays in use: there is a received path.
+                        super::route::reconcile_vpn_swap_ilm(
+                            &self.ctx.rib,
+                            Some(&self.nexthop_cache),
+                            Some(t),
+                            *p,
+                            || None,
+                        );
                     }
                     let changes = t.beside_changes(*p, previous, med);
                     beside.extend(
@@ -7943,6 +7952,13 @@ impl Bgp {
                         super::vrf::follow::changed_alternate(t, *p, previous, med)
                     {
                         self.vrfs_follow_v6(*rd, *p, std::slice::from_ref(winner), &[], None);
+                        super::route::reconcile_vpn_swap_ilm(
+                            &self.ctx.rib,
+                            Some(&self.nexthop_cache),
+                            Some(t),
+                            *p,
+                            || None,
+                        );
                     }
                     let changes = t.beside_changes(*p, previous, med);
                     beside.extend(
