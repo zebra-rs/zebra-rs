@@ -468,6 +468,13 @@ impl Reexport {
             self.inter_as_hybrid
         }
     }
+
+    /// Does a route an iBGP peer sent, imported from `from`, go into `table`
+    /// for iBGP peers as well? Only to join a fabric and a core, which is
+    /// what `gateway-pe` is for.
+    pub fn ibgp_to_ibgp(self, from: ImportSource, table: ImportSource) -> bool {
+        self.gateway_pe && from != table
+    }
 }
 
 impl BgpVrfConfig {

@@ -2213,11 +2213,11 @@ pub struct BgpRib {
     /// Option AB hybrid ASBR re-originates back at it. Default `false`.
     pub vrf_imported: bool,
     /// Stands for a VPN or Type-5 route that an iBGP peer sent: a VRF's
-    /// import of it, or what an `inter-as-hybrid` VRF makes of that import in
-    /// the same table. Both are `Originated`, so `typ` does not say it. The second
-    /// is not for iBGP peers, as the route itself is not. Otherwise two
-    /// ASBRs of one AS would each stand on the other's copy, and keep the
-    /// route after its origin withdrew it.
+    /// import of it, or what an `inter-as-hybrid` VRF makes of that import.
+    /// Both are `Originated`, so `typ` does not say it. The second is not for
+    /// iBGP peers, as the route itself is not. Otherwise two ASBRs of one AS
+    /// would each stand on the other's copy, and keep the route after its
+    /// origin withdrew it.
     pub via_ibgp: bool,
     /// Explicit local unicast import. Kept separate from RD-based imports.
     pub local_import: Option<Arc<super::vrf::local::LocalCandidate>>,

@@ -1187,10 +1187,11 @@ module zebra-bgp-vrf {
            packet is forwarded per-VRF (combining the per-VPN control of
            Option A with the single-session scale of Option B). The
            re-import loop is broken by excluding the originating VRF from
-           the import fan-out and by eBGP AS-path. A VPN route imported from
-           an iBGP peer is re-exported as a VPN route to eBGP peers only, and
-           a Type-5 route as a Type-5 route, so that two ASBRs of one AS do
-           not keep a withdrawn route alive between them.
+           the import fan-out and by eBGP AS-path. A VPN or EVPN Type-5
+           route imported from an iBGP peer is re-exported to eBGP peers
+           only, so that two ASBRs of one AS do not keep a withdrawn route
+           alive between them. With `gateway-pe` as well, it still goes from
+           one of the two kinds to the other for all peers.
            Default false leaves an ordinary intra-AS L3VPN VRF unchanged.";
       }
       leaf gateway-pe {
