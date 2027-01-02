@@ -122,14 +122,16 @@ route reflector or by a direct iBGP session. Each imports the other's
 re-exports. So that neither keeps a route alive on the other's copy after
 the origin has withdrawn it, an ASBR follows the usual iBGP rule:
 
-- a VPN route it imported from an **iBGP** peer is re-exported to **eBGP**
-  peers only, never to iBGP peers;
+- a VPN route it imported from an **iBGP** peer is re-exported as a VPN route
+  to **eBGP** peers only, never to iBGP peers;
 - a route from the other AS is re-exported to all peers, also while the
   copy of the other ASBR is the better path in the VRF.
 
-This covers VPNv4 and VPNv6. It does not cover EVPN Type-5: two
-`inter-as-hybrid` ASBRs that also exchange Type-5 routes of the same VRF
-can still keep a withdrawn route alive between them.
+The same goes for EVPN Type-5 routes, among EVPN peers. It does not go from
+one kind of route to the other: a VPN route from an iBGP peer still becomes a
+Type-5 route for all EVPN peers, and the other way around. Two
+`inter-as-hybrid` ASBRs that exchange both kinds of routes of the same VRF
+can therefore still keep a withdrawn route alive between them.
 
 ### An ASBR that is a route reflector
 
@@ -142,6 +144,9 @@ sends, and that an `inter-as-hybrid` VRF imports, then goes
 
 The traffic between the PEs does not go through the VRF of the ASBR, so each
 PE needs a transport path to the next hop of the other.
+
+The other iBGP peers get a PE's EVPN Type-5 route in the same way. An eBGP
+peer gets both that route and the route of the VRF.
 
 ## Forwarding
 

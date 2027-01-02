@@ -1,18 +1,22 @@
-//! A VPN route that an `inter-as-hybrid` VRF made from one an iBGP peer sent
-//! goes to eBGP peers, and not to iBGP peers, nor to route-reflector clients.
+//! A VPN or Type-5 route that an `inter-as-hybrid` VRF made from one an iBGP
+//! peer sent goes to eBGP peers, and not to iBGP peers, nor to route-reflector
+//! clients.
 //! Those get the route itself, by reflection (`vpn_import_next_hop.rs`).
 use super::addpath_nht_review_tests::{Rx, add_peer, fresh_bgp};
 use super::*;
 use crate::bgp::route::BgpRib;
 use crate::bgp::vrf::{BgpGlobalMsg, ExportTo};
-use bgp_packet::{Afi, AfiSafi, BgpAttr, Med, Safi};
+use bgp_packet::{Afi, AfiSafi, BgpAttr, EvpnPrefix, Med, Safi};
 use ipnet::IpNet;
 
 const RD: &str = "65001:1";
 const PREFIXES: [&str; 2] = ["10.71.1.0/24", "2001:db8:71:1::/64"];
+const TABLES: [ExportTo; 2] = [ExportTo::Vpn, ExportTo::Evpn];
 
 struct Lab {
     bgp: Bgp,
+    /// The table the VRF exports to.
+    to: ExportTo,
     /// iBGP, a route-reflector client, and iBGP with ADD-PATH.
     ibgp: [usize; 3],
     /// eBGP, without ADD-PATH and with it.
@@ -21,11 +25,13 @@ struct Lab {
 }
 
 impl Lab {
-    fn new() -> Self {
-        let fams = [Afi::Ip, Afi::Ip6].map(|afi| AfiSafi {
-            afi,
-            safi: Safi::MplsVpn,
-        });
+    fn new(to: ExportTo) -> Self {
+        let fams = [
+            (Afi::Ip, Safi::MplsVpn),
+            (Afi::Ip6, Safi::MplsVpn),
+            (Afi::L2vpn, Safi::Evpn),
+        ]
+        .map(|(afi, safi)| AfiSafi { afi, safi });
         let mut bgp = fresh_bgp();
         let mut rx = Vec::new();
         let mut add = |addr: &str, remote_as, addpath: &[AfiSafi]| {
@@ -56,11 +62,14 @@ impl Lab {
         let cfg = crate::bgp::vrf_config::BgpVrfConfig {
             rd: Some(RD.parse().unwrap()),
             inter_as_hybrid: true,
+            evpn_advertise_v4: true,
+            evpn_advertise_v6: true,
             ..Default::default()
         };
         bgp.vrfs.insert("red".into(), cfg);
         Lab {
             bgp,
+            to,
             ibgp,
             ebgp,
             _rx: rx,
@@ -70,7 +79,7 @@ impl Lab {
     fn export(&mut self, prefix: &str, med: u32, via_ibgp: bool) {
         let mut attr = BgpAttr::new();
         attr.med = Some(Med::new(med));
-        let (vrf, label, to) = ("red".to_string(), 100, ExportTo::Vpn);
+        let (vrf, label, to) = ("red".to_string(), 100, self.to);
         self.bgp
             .process_vrf_global_msg(match prefix.parse().unwrap() {
                 IpNet::V4(prefix) => BgpGlobalMsg::Export {
@@ -97,7 +106,10 @@ impl Lab {
         let rd = RD.parse().unwrap();
         peers.map(|ident| {
             let out = &self.bgp.peers.get_by_idx(ident).unwrap().adj_out;
-            let rows = match prefix.parse().unwrap() {
+            let prefix: IpNet = prefix.parse().unwrap();
+            let type5 = EvpnPrefix::IpPrefix { eth_tag: 0, prefix };
+            let rows = match prefix {
+                _ if self.to.evpn() => out.evpn.get(&rd).and_then(|t| t.0.get(&type5)),
                 IpNet::V4(p) => out.v4vpn.get(&rd).and_then(|t| t.0.get(&p)),
                 IpNet::V6(p) => out.v6vpn.get(&rd).and_then(|t| t.0.get(&p)),
             };
@@ -117,10 +129,17 @@ impl Lab {
     }
 }
 
+/// Both tables with both prefixes.
+fn cases() -> impl Iterator<Item = (ExportTo, &'static str)> {
+    TABLES
+        .into_iter()
+        .flat_map(|to| PREFIXES.map(|prefix| (to, prefix)))
+}
+
 #[tokio::test]
 async fn a_route_made_from_an_ibgp_one_goes_to_ebgp_peers_alone() {
-    for prefix in PREFIXES {
-        let mut lab = Lab::new();
+    for (to, prefix) in cases() {
+        let mut lab = Lab::new(to);
         lab.export(prefix, 70, true);
         lab.have(prefix, None, Some(70));
     }
@@ -131,8 +150,8 @@ async fn a_route_made_from_an_ibgp_one_goes_to_ebgp_peers_alone() {
 /// with the path.
 #[tokio::test]
 async fn ibgp_peers_lose_the_route_when_only_an_ibgp_one_is_left() {
-    for prefix in PREFIXES {
-        let mut lab = Lab::new();
+    for (to, prefix) in cases() {
+        let mut lab = Lab::new(to);
         lab.export(prefix, 70, false);
         lab.have(prefix, Some(70), Some(70));
         // With other attributes, and with the same.
@@ -142,5 +161,17 @@ async fn ibgp_peers_lose_the_route_when_only_an_ibgp_one_is_left() {
             lab.export(prefix, 70, false);
             lab.have(prefix, Some(70), Some(70));
         }
+    }
+}
+
+/// The Type-5 is made again when what it is made with changes: what an iBGP
+/// peer sent is still not for iBGP peers.
+#[tokio::test]
+async fn a_type5_made_again_still_goes_to_ebgp_peers_alone() {
+    for prefix in PREFIXES {
+        let mut lab = Lab::new(ExportTo::Evpn);
+        lab.export(prefix, 70, true);
+        lab.bgp.reoriginate_vrf_type5("red");
+        lab.have(prefix, None, Some(70));
     }
 }

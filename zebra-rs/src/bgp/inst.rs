@@ -1091,6 +1091,15 @@ pub struct EviConfig {
 /// its tag and its subtype (`Bgp::redist_origination`).
 type RedistCost = (u32, u32, crate::rib::RibSubType);
 
+/// A VRF's export as [`Bgp::export_vrf_type5`] got it.
+#[derive(Clone)]
+struct VrfType5 {
+    attr: std::sync::Arc<bgp_packet::BgpAttr>,
+    label: u32,
+    /// [`BgpRib::via_ibgp`](super::route::BgpRib::via_ibgp).
+    via_ibgp: bool,
+}
+
 pub struct Bgp {
     pub asn: u32,
     /// Effective BGP Identifier — what OPENs, EVPN RDs and the show
@@ -1672,7 +1681,7 @@ pub struct Bgp {
     /// Type-5 routes are made from it again when those change. A gateway
     /// PE's export may be in the EVPN table and not in the VPN one, or
     /// wait here for the VXLAN device.
-    vrf_type5: BTreeMap<String, BTreeMap<ipnet::IpNet, (std::sync::Arc<bgp_packet::BgpAttr>, u32)>>,
+    vrf_type5: BTreeMap<String, BTreeMap<ipnet::IpNet, VrfType5>>,
     /// `if-name` → `ifindex` mirror fed by `RibRx::LinkAdd`. Needed
     /// because the YANG callback receives a name but
     /// `PeerKey::Interface` keys on ifindex. Lookups that miss
@@ -9611,6 +9620,7 @@ impl Bgp {
         net: ipnet::IpNet,
         attr: &bgp_packet::BgpAttr,
         label: u32,
+        via_ibgp: bool,
     ) {
         let advertise = self.vrfs.get(vrf).is_some_and(|c| match net {
             ipnet::IpNet::V4(_) => c.evpn_advertise_v4,
@@ -9620,10 +9630,14 @@ impl Bgp {
             return;
         }
         let attr = self.shard.intern(attr.clone());
-        self.vrf_type5
-            .entry(vrf.to_string())
-            .or_default()
-            .insert(net, (attr, label));
+        self.vrf_type5.entry(vrf.to_string()).or_default().insert(
+            net,
+            VrfType5 {
+                attr,
+                label,
+                via_ibgp,
+            },
+        );
         self.originate_vrf_type5(vrf, net);
     }
 
@@ -9662,7 +9676,7 @@ impl Bgp {
     /// there is withdrawn. The VXLAN device's arrival brings it back.
     fn originate_vrf_type5(&mut self, vrf: &str, net: ipnet::IpNet) {
         let held = self.vrf_type5.get(vrf).and_then(|t| t.get(&net));
-        let (Some((attr, label)), Some(cfg)) = (held.cloned(), self.vrfs.get(vrf)) else {
+        let (Some(held), Some(cfg)) = (held.cloned(), self.vrfs.get(vrf)) else {
             return;
         };
         let Some(rd) = cfg.rd else {
@@ -9674,9 +9688,9 @@ impl Bgp {
                 self.evpn_withdraw_type5(rd, net);
                 return;
             }
-            None => (label, None),
+            None => (held.label, None),
         };
-        let mut attr = (*attr).clone();
+        let mut attr = (*held.attr).clone();
         let srv6 = self.srv6_export_nexthop(vrf, &mut attr);
         let afi = match net {
             ipnet::IpNet::V4(_) => bgp_packet::Afi::Ip,
@@ -9689,7 +9703,7 @@ impl Bgp {
             ),
             None => attr,
         };
-        self.evpn_originate_type5(rd, net, tagged, label, srv6, vxlan);
+        self.evpn_originate_type5(rd, net, tagged, label, srv6, vxlan, held.via_ibgp);
     }
 
     /// The `(l3vni, vtep, rmac)` for an EVPN symmetric-IRB (`encapsulation
@@ -9746,7 +9760,7 @@ impl Bgp {
                 let mut attr = attr;
                 clear_learned_forwarding_attrs(&mut attr);
                 if to.evpn() {
-                    self.export_vrf_type5(&vrf, ipnet::IpNet::V4(prefix), &attr, label);
+                    self.export_vrf_type5(&vrf, ipnet::IpNet::V4(prefix), &attr, label, via_ibgp);
                 }
                 if !to.vpn() {
                     return;
@@ -9938,7 +9952,7 @@ impl Bgp {
                 let mut attr = attr;
                 clear_learned_forwarding_attrs(&mut attr);
                 if to.evpn() {
-                    self.export_vrf_type5(&vrf, ipnet::IpNet::V6(prefix), &attr, label);
+                    self.export_vrf_type5(&vrf, ipnet::IpNet::V6(prefix), &attr, label, via_ibgp);
                 }
                 if !to.vpn() {
                     return;
